@@ -29,7 +29,7 @@ import wallpaper as wp
 from approvals import Approvals
 from codex_watch import DONE, ERROR, IDLE, SLOTS, UNKNOWN, WAIT, WORK, Watcher, auto_review
 from overlay import Overlay
-from pad import OFF, Link, Pad, rgb
+from pad import OFF, REST, Link, Pad, rgb
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
@@ -56,7 +56,6 @@ APPS = {exe: app for app, exe in apps.EXE.items()}
 
 BLOCKED = "当前软件是以管理员身份运行的，Windows 不让按键传进去。\n请把它完全退出、再普通打开，或者双击「管理员启动.cmd」。"
 SPINNING = ("Windows 语音输入一直在转圈，没有打开麦克风。\n请双击「修复系统语音.bat」，并检查网络和代理。")
-REST = 4                # 上次退出后隔这么多秒再连灯板。接得太快（0.3 秒）时 Windows 的 MIDI 服务卡死过
 SPIN = 8                # 发出 Win+H 后这么久还没打开麦克风，就算卡住
 BREATH = 2.0            # 按下切换键后呼吸多少秒
 
@@ -188,13 +187,15 @@ class App:
     def _device(self):
         if self.pad.stuck:
             self.jam += 1
-            if self.jam == 2 or self.jam % 150 == 0:    # 刚从睡眠醒来会误判一次，所以数到 2；之后每 5 分钟提醒
-                logging.warning("灯板卡住：Windows 的 MIDI 服务没有答复")
+            if self.jam == 2 or self.jam % 150 == 0:    # 刚从睡眠醒来会误判一次，所以数到 2；之后每 5 分钟再试一次
+                logging.warning("灯板卡住：%s", self.pad.error)
                 admin = actions.is_admin()
                 if admin:                   # 只拔插不够，死锁的服务也要结束
                     threading.Thread(target=actions.reset_midi, daemon=True).start()
-                self.overlay.toast("Launchpad 卡住了：Windows 的 MIDI 服务没有答复。\n" + (
-                    "请把 USB 线拔下，等 3 秒再插回，会自动恢复。" if admin else "请双击「修复灯板.bat」，按里面的提示做。"), 20000)
+                if self.jam == 2:           # 一直留在屏幕上，恢复了才收起；用户点掉就不再弹
+                    self.overlay.pin("Launchpad 卡住了：Windows 的 MIDI 服务没有答复。\n" + (
+                        "请把 USB 线拔下，等 3 秒再插回，会自动恢复。" if admin else "请双击「修复灯板.bat」，按里面的提示做。")
+                        + "\n恢复后这条提示会自己消失，点一下可以先关掉。")
         else:
             self.jam = 0
         if self.pad.online != self.was_online:
@@ -202,6 +203,7 @@ class App:
             self.hold, self.voice = None, None
             if self.pad.online:
                 self.service, self.lost = actions.midi_pid(), 0
+                self.overlay.unpin()
             logging.info("Launchpad %s", "已连接" if self.pad.online else "已断开：" + self.pad.error)
             self.overlay.toast("Launchpad 已连接" if self.pad.online else "Launchpad 已断开")
         if not self.pad.online and not self.pad.stuck and actions.midi_pid() not in (0, self.service):

@@ -22,4 +22,5 @@ __pycache__/
 /vendor/comtypes/gen/
 /vendor/comtypes/test/
 *.tmp
+*.mp4
 *.log

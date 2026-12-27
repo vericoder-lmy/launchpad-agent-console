@@ -310,6 +310,7 @@ class FlowTest(Base):
         """灯板卡住要告诉用户。"""
         said = []
         self.app.overlay.toast = lambda text, *a: said.append(text)
+        self.app.overlay.pin, self.app.overlay.unpin = said.append, lambda: said.append("收起")
         self.app._device()
         self.pad.online, self.pad.stuck = False, True
         self.app._device()
@@ -319,7 +320,32 @@ class FlowTest(Base):
         self.assertEqual((self.app.snapshot()["on"], self.app.snapshot()["stuck"]), (False, True))
         self.pad.online, self.pad.stuck = True, False
         self.app._device()
-        self.assertEqual((said[-1], self.app.jam), ("Launchpad 已连接", 0))
+        self.assertEqual((said[-2:], self.app.jam), (["收起", "Launchpad 已连接"], 0))
+
+    def test_pinned_tip(self):
+        """卡住的提示一直留着：别的小提示和审批窗过后会回来，收起或点掉才没有。"""
+        o = self.app.overlay
+        seen = lambda: (bool(o.tip.winfo_viewable()), o.tip_label.cget("text"))
+
+        def wait(ok):
+            self.spin(until=ok)
+            self.assertTrue(ok(), seen())
+        wait(lambda: self.app.was_online)       # 刚连上时会收起卡住的提示
+        o.pin("卡住了")
+        wait(lambda: seen() == (True, "卡住了"))
+        o.toast("壁纸", 50)
+        self.assertEqual(o.tip_label.cget("text"), "壁纸")
+        wait(lambda: seen() == (True, "卡住了"))
+        self.start()
+        wait(lambda: o.req and not seen()[0])
+        self.key(93)
+        self.assertEqual(self.behavior(), "deny")
+        wait(lambda: seen() == (True, "卡住了"))
+        o.unpin()
+        wait(lambda: not seen()[0])
+        o.pin("卡住了")
+        o.unpin(True)                           # 用户点掉
+        wait(lambda: not seen()[0])
 
     def test_jump(self):
         self.key(83)
@@ -536,7 +562,7 @@ class FlowTest(Base):
         for admin in (True, False):
             self.app.jam, self.pad.stuck = 1, True
             with mock.patch.multiple(actions, is_admin=lambda: admin, reset_midi=mock.DEFAULT) as a, \
-                    mock.patch.object(self.app.overlay, "toast") as toast:
+                    mock.patch.object(self.app.overlay, "pin") as toast:
                 self.app._device()
                 time.sleep(.1)
             self.assertEqual(a["reset_midi"].call_count, int(admin))
@@ -691,17 +717,17 @@ class TestLink(unittest.TestCase):
     """灯板通信在单独的线程里，卡死时不拖累主程序。"""
 
     class Slow:
-        online, error = False, "没找到设备"
+        online, error, closed, why, opened = False, "没找到设备", -99, "", 0
 
         def __init__(self):
             self.events, self.shown, self.log, self.gate = queue.SimpleQueue(), {}, [], threading.Event()
             self.gate.set()
 
-        def alive(self): return True
+        def check(self): return self.why
 
         def open(self):
             self.gate.wait()
-            self.online = True
+            self.online, self.why, self.opened = True, "", time.monotonic()
             return True
 
         def show(self, f):
@@ -712,7 +738,7 @@ class TestLink(unittest.TestCase):
 
         def brightness(self, v): self.log.append(v)
 
-        def close(self, restore=True): self.online = False
+        def close(self, restore=True): self.online, self.closed = False, time.monotonic()
 
     def until(self, ok, secs=4):
         end = time.monotonic() + secs
@@ -741,6 +767,32 @@ class TestLink(unittest.TestCase):
             self.until(lambda: link.online and slow.shown == {11: 49} and slow.log[-1] == 90)
             link.close()
             self.assertFalse(link.thread.is_alive())
+
+    def test_rest(self):
+        """关掉连接后要歇一会儿才重连，接得太快会弄死 MIDI 服务。"""
+        slow = self.Slow()
+        link = pad.Link(slow)
+        self.until(lambda: link.online)
+        slow.why = "USB 已拔下"
+        self.until(lambda: not link.online)
+        self.assertEqual(link.error, "USB 已拔下")
+        self.until(lambda: link.online, 9)
+        self.assertGreaterEqual(slow.opened - slow.closed, pad.REST)
+        link.close()
+
+    def test_check(self):
+        """USB 还插着时，偶尔没列出灯板不断开；真的拔了、重新插过、一直没列出才断开。"""
+        p, here, gone = pad.Pad(), (1, 1), (None, 1)
+        p.seen = 5
+
+        def look(ports, when=5):
+            with mock.patch.multiple(pad, find_ports=lambda: ports, arrival=lambda: when):
+                return p.check()
+        self.assertEqual([look(here), look(gone), look(gone), look(here), p.miss], ["", "", "", "", 0])
+        self.assertEqual([bool(look(gone)) for _ in range(pad.MISSES)], [False] * (pad.MISSES - 1) + [True])
+        p.miss = 0
+        self.assertEqual((look(here, 0), look(here, 6)), ("USB 已拔下", "USB 重新插过"))
+        self.assertEqual(look(here, None), "")          # 查不到 USB 信息时只看端口列表
 
 
 class TestApps(unittest.TestCase):

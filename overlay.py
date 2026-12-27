@@ -56,7 +56,9 @@ class Overlay:
         self.tip_label = tk.Label(self.tip, bg=BG, fg=FG, font=(FONT, 11), padx=18, pady=10, wraplength=420,
                                   justify="left")
         self.tip_label.pack()
+        self.tip_label.bind("<Button-1>", lambda e: self.unpin(True))
         self._tip_job = None
+        self.pinned = ""            # 要一直留着的提示
 
     def _place(self, w):
         w.update_idletasks()
@@ -72,6 +74,7 @@ class Overlay:
             if self.req:
                 self.req = None
                 self.win.withdraw()
+                self._rest()
             return
         if req is not self.req:
             self.req = req
@@ -96,6 +99,29 @@ class Overlay:
             return
         self.tip_label.config(text=text)
         self._place(self.tip)
+        self._cancel()
+        self._tip_job = self.root.after(ms, self._rest)
+
+    def _cancel(self):
         if self._tip_job:
             self.root.after_cancel(self._tip_job)
-        self._tip_job = self.root.after(ms, self.tip.withdraw)
+            self._tip_job = None
+
+    def _rest(self):
+        """小提示到时间了：有要留着的就换回它，没有就收起。"""
+        self._cancel()
+        if self.pinned and not self.req:
+            self.tip_label.config(text=self.pinned)
+            self._place(self.tip)
+        else:
+            self.tip.withdraw()
+
+    def pin(self, text):
+        """一直留在屏幕上，直到 unpin 或被点掉。"""
+        self.pinned = text
+        self._rest()
+
+    def unpin(self, now=False):
+        had, self.pinned = self.pinned, ""
+        if now or had and not self._tip_job:
+            self._rest()
