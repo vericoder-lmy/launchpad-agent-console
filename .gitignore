@@ -1,0 +1,25 @@
+# 个人设置、日志、令牌
+/data/
+# 真机照片（版权归 Novation，只在本机用）
+/assets/photo.webp
+# 本机的备份、宣传片、内部记录
+/backup/
+/promo/
+/方案.md
+# 文档里只上传 README 用到的图
+/docs/*
+!/docs/hero.jpg
+!/docs/web_keys.jpg
+!/docs/web_walls.jpg
+!/docs/walls.png
+!/docs/walls_ai.png
+!/docs/draw_walls.py
+!/docs/draw_brands.py
+# 自动生成的
+__pycache__/
+*.pyc
+/vendor/bin/
+/vendor/comtypes/gen/
+/vendor/comtypes/test/
+*.tmp
+*.log

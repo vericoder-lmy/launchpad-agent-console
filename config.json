@@ -1,0 +1,8 @@
+{
+  "port": 23401,
+  "approval_wait": 60,
+  "brightness": 80,
+  "voice_key": "ctrl+shift+d",
+  "wallpaper_brightness": 0.6,
+  "wallpaper_alert": true
+}

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Launchpad 设置</title>
+<style>/*CSS*/</style>
+</head>
+<body>
+<canvas id="bg" aria-hidden="true"></canvas>
+<header>
+  <h1>Launchpad</h1>
+  <div id="status" role="status"><i></i><span>正在连接…</span></div>
+  <label class="switch" title="背景和壁纸预览的动画"><input type="checkbox" id="play" checked><b></b>动效</label>
+  <button id="undo" disabled>撤销</button><button id="reset">恢复默认</button>
+</header>
+<main>
+  <section id="stage">
+    <div id="device"><canvas id="aura" width="40" height="40" aria-hidden="true"></canvas><canvas id="pad" aria-hidden="true"></canvas><div id="board"></div></div>
+    <p id="warn"></p>
+  </section>
+  <aside id="panel">
+    <nav><button data-tab="edit">按键</button><button data-tab="walls">壁纸</button></nav>
+    <div id="edit"></div>
+    <div id="walls" hidden></div>
+  </aside>
+</main>
+<script>/*JS*/</script>
+</body>
+</html>
