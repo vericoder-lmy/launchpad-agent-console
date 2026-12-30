@@ -6,7 +6,7 @@ const CLOSED='设置程序已经关闭，请重新双击「网页设置.bat」';
 const PRESET=['#eeeeee','#d62c28','#ff7a18','#fad028','#1eb254','#18a0a8','#2f6bea','#803cc8','#d05cff','#ff5fa8'];
 const LAMPS=[];for(let r=9;r;r--)for(let c=1;c<10;c++)LAMPS.push(r*10+c); // 左上到右下，和控制台的顺序一致
 const LUT=Array.from({length:128},(_,v)=>255*(v/127)**(1/1.8));            // 灯的亮度值 -> 屏幕亮度
-let S,keys,sel=94,tab='edit',group,family,who='codex',history=[],acts={},frames={};
+let S,keys,sel=94,tab='edit',group,family,who='codex',when='idle',history=[],acts={},frames={};
 let savedText='',dirty=false,saving=false,saveTimer;
 let live=null,link='wait',lastHit=null,note=null,noteTimer,lookHold=0;    // live：设备此刻的真实灯光
 let play=!/lp_motion=0/.test(document.cookie);
@@ -55,25 +55,25 @@ function take(d){
   }
   if(d.hit){if(lastHit!==null&&d.hit[0]!==lastHit)flash(d.hit[1]);lastHit=d.hit[0]}
   if(d.wall&&performance.now()>lookHold){ // 在设备上换了壁纸、亮度
-    const now={wallpaper:d.wall,split:d.split,apps:d.apps,speed:d.speed,brightness:d.b},was=S.look.split;
+    const now={wallpaper:d.wall,split:d.split,board:!!d.board,apps:d.apps,states:d.states||S.look.states,speed:d.speed,brightness:d.b},was=S.look.split;
     if(Object.keys(now).some(k=>JSON.stringify(now[k])!==JSON.stringify(S.look[k]))){Object.assign(S.look,now);was===now.split?markWalls():drawWalls()}}
-  status();
+  markNow();status();
 }
 function paint(){device?.(px);aura?.(px)}
-function simulate(i){
-  const fs=frames[wallOf(who)],f=fs?.[i%fs.length];
+function simulate(){
+  const f=picture(who,tab==='walls'?when:'idle');
   LAMPS.forEach((n,at)=>{
-    const v=keys[n],r=at/9|0,c=at%9;let h='000000';
-    if(n===99)h='6e4a30';else if(v.action==='wall'||follows(v.action)){if(f&&r>1&&c<8)h=f.substr(((r-2)*8+c)*6,6)}
+    const v=keys[n],r=at/9|0,c=at%9;let h='000000',cell=-1;
+    if(n===99)h='6e4a30';else if(v.action==='wall'||follows(v.action)){if(f&&r>1&&c<8)cell=((r-2)*8+c)*3}
     else if(v.action.startsWith('session'))h='55515f';else if(v.color)h=v.color.slice(1);
-    for(let j=0;j<3;j++)px[at*4+j]=parseInt(h.substr(j*2,2),16);
+    for(let j=0;j<3;j++)px[at*4+j]=cell<0?parseInt(h.substr(j*2,2),16):f[cell+j];
   });
   paint();
 }
 function flash(n){const k=$(`[data-n="${n}"]`);if(!k)return;k.classList.remove('hit');void k.offsetWidth;k.classList.add('hit');setTimeout(()=>k.classList.remove('hit'),600)}
 
 // ---- 按键 ----
-const follows=action=>action.startsWith('app:')||['sys_voice','force_send'].includes(action); // 平时跟随壁纸、按下才呼吸的键
+const follows=action=>action.startsWith('app:')||['overview','sys_voice','force_send'].includes(action); // 平时跟随壁纸、按下才呼吸的键
 const logo=action=>{ // 这些键用标志表示；没有标志时返回 undefined
   const svg=follows(action)&&LOGOS[action.replace('app:','')];
   return svg?el('img',{className:'logo',src:'data:image/svg+xml,'+encodeURIComponent(svg),alt:'',draggable:false}):undefined};
@@ -152,25 +152,42 @@ function combo(e){
 }
 
 // ---- 壁纸 ----
-const wallOf=app=>S.look.split&&S.look.apps[app]||S.look.wallpaper; // 和 wallpaper.py 的 wall_of 一致
+const ownWall=(app,s)=>S.look.split&&S.look.states[app]?.[s];                                       // 和 wallpaper.py 的 own_wall 一致
+const wallOf=(app,s)=>ownWall(app,s)||S.look.split&&S.look.apps[app]||S.look.wallpaper;            // 和 wallpaper.py 的 wall_of 一致
+const TIPS={idle:'没有会话在干活时显示。',work:'有会话正在干活时显示。',done:'做完后至少显示 8 秒，你切过去看了才变回平时。',
+  wait:'等你批准时显示，默认是橙色闪。危险命令总是红色。',error:'会话出错时显示，你切过去看了才变回平时。'};
 const wallName=id=>S.walls.find(w=>w.id===id).name;
 function pickWall(w){
   if(!S.look.split)return look({wallpaper:w.id},`壁纸已换成「${w.name}」`);
+  if(when!=='idle')return setStates({...S.look.states[who],[when]:w.id},`${APP[who]}「${S.when[when]}」时显示「${w.name}」`);
   look({wallpaper:w.id,app:who},`${APP[who]} 的壁纸已换成「${w.name}」`+(live&&live.app!==who?`，切到 ${APP[who]} 时显示`:''));
 }
-async function setSplit(on){if(on===S.look.split)return;if(on&&live)who=live.app;family=null;
+const mineOf=(app,s)=>s==='idle'?wallOf(app):ownWall(app,s)||(s==='wait'?'flash':undefined);  // 这一格现在选的是哪款；空的表示和平时一样
+const suited=app=>Object.entries(S.sets[app]).every(([s,w])=>mineOf(app,s)===w);
+const setStates=(states,msg)=>look({app:who,states},msg); // 设备会把新选的先显示几秒
+async function setSplit(on){if(on===S.look.split)return;if(on&&live)who=live.app;family=null;when='idle';
   await look({split:on},on?'现在每个软件用自己的壁纸':'现在所有软件用同一款壁纸');drawWalls()}
+function setBoard(on){if(on===S.look.board)return;S.look.board=on;markMode();look({board:on},on?'灯板现在显示三家总览':'灯板现在显示壁纸')}
+function markMode(){for(const b of document.querySelectorAll('#mode button'))b.classList.toggle('on',!!b.value===S.look.board);$('#behind').hidden=!S.look.board;$('#board').classList.toggle('sum',S.look.board)}
 async function look(body,msg){
   lookHold=performance.now()+1500;
   try{const d=await api('look',body);S.look=d.look;markWalls();if(msg)say(msg)}catch(e){say(e.message,'bad');markWalls()}
 }
 function drawWalls(){
   const box=$('#walls'),seg=el('div',{className:'row seg'}),cards=el('div',{className:'cards'});box.replaceChildren();
-  family??=S.walls.find(w=>w.id===wallOf(who)).family;
+  const at=S.look.split?mineOf(who,when):wallOf(who);family??=at?S.walls.find(w=>w.id===at).family:APP[who]; // 打开现在选中的那款所在的分类
   const way=(on,name)=>el('button',{textContent:name,className:on===S.look.split?'on':'',onclick:()=>setSplit(on)});
-  box.append(el('div',{className:'two'},way(false,'统一壁纸'),way(true,'每个软件不同')));
+  box.append(el('div',{className:'two'},way(false,'统一壁纸'),way(true,'每个软件不同')),
+    el('p',{id:'behind',className:'tip',textContent:'灯板正显示三家总览。这里选的壁纸，换回「动态壁纸」后才看得到。'}));
   if(S.look.split)box.append(el('div',{className:'who'},...Object.keys(APP).map(a=>{
-    const b=el('button',{title:`给 ${APP[a]} 选壁纸`,onclick:()=>{who=a;family=null;drawWalls()}},logo('app:'+a)||'',el('span',{textContent:APP[a]}),el('small'));b.dataset.app=a;return b})));
+    const b=el('button',{title:`给 ${APP[a]} 选壁纸`,onclick:()=>{who=a;if(!S.states[a].includes(when))when='idle';family=null;drawWalls()}},logo('app:'+a)||'',el('span',{textContent:APP[a]}),el('small'));b.dataset.app=a;return b})),
+    el('div',{className:'when'},...['idle',...S.states[who]].map(s=>{
+      const b=el('button',{title:TIPS[s],onclick:()=>{when=s;family=null;drawWalls()}},el('canvas',{width:80,height:70}),el('b',{textContent:S.when[s]||'平时'}),el('small'));b.dataset.when=s;return b})),
+    el('div',{className:'line'},el('p',{className:'tip',textContent:TIPS[when]}),
+      el('button',{id:'same',textContent:when==='idle'?'全部同平时':'同平时',title:when==='idle'?'各个状态都不再单独用壁纸':'这个状态不再单独用壁纸',
+        onclick:()=>{const{[when]:_,...rest}=S.look.states[who];setStates(when==='idle'?{}:rest,`${APP[who]} ${when==='idle'?'各个状态都':`「${S.when[when]}」`}和平时一样了`)}}),
+      el('button',{id:'suit',textContent:'整套配套',title:`${APP[who]} 平时和每个状态都换成同一个主题的一套`,onclick:()=>{
+        const{idle,...states}=S.sets[who];look({app:who,wallpaper:idle,states},`${APP[who]} 换成了配套的一整套`+(live?'，灯板上正在依次显示':''))}})));
   for(const f of new Set(S.walls.map(w=>w.family)))seg.append(el('button',{className:f===family?'on':'',onclick:()=>{family=f;drawWalls()}},...[logo('app:'+f.toLowerCase()),f].filter(Boolean)));
   const slider=(name,key,min,max,step,show)=>{
     const r=el('input',{type:'range',min,max,step,value:S.look[key],id:key,ariaLabel:name}),t=el('span',{id:key+'Text'});let last=0;
@@ -187,29 +204,52 @@ function drawWalls(){
     w.card=el('div',{className:'w'},w.cv,el('label',{},w.name,w.ck));w.card.dataset.id=w.id;cards.append(w.card)}
   box.append(cards,el('p',{className:'tip',style:'margin-top:12px',textContent:'打勾的会在按「上一个 / 下一个壁纸」时轮到。'}));
   slider('亮度','brightness',5,127,1,v=>Math.round(v/1.27)+'%');slider('速度','speed',.25,3,.25,v=>v+' 倍');
-  markWalls();thumbs();
+  markWalls();
 }
 function markWalls(){
-  for(const w of S.walls)if(w.card){w.card.classList.toggle('on',w.id===wallOf(who));w.ck.checked=S.look.enabled.includes(w.id)}
+  const mine=S.look.split?mineOf(who,when):wallOf(who);
+  for(const w of S.walls)if(w.card){w.card.classList.toggle('on',w.id===mine);w.ck.checked=S.look.enabled.includes(w.id)}
   for(const b of document.querySelectorAll('.who button')){b.classList.toggle('on',b.dataset.app===who);b.lastChild.textContent=wallName(wallOf(b.dataset.app))}
+  for(const b of document.querySelectorAll('.when button')){const s=b.dataset.when,own=mineOf(who,s);
+    b.classList.toggle('on',s===when);b.classList.toggle('same',!own);b.lastChild.textContent=own?wallName(own):'同平时'}
+  if($('#same')){$('#same').hidden=when==='wait'||!(when==='idle'?Object.keys(S.look.states[who]).length:mine);$('#suit').classList.toggle('on',suited(who))}
+  markMode();markNow();thumbs();
   for(const k of['brightness','speed']){const r=$('#'+k);if(r){if(+r.value!==S.look[k])r.value=S.look[k];r.show()}}
 }
-let phase=0;
+function markNow(){for(const b of document.querySelectorAll('.when button'))b.classList.toggle('now',!!live&&live.app===who&&(live.doing||'idle')===b.dataset.when)}
+let phase=0; // 壁纸走到第几秒
+const FPS=20,cell=new Uint8ClampedArray(168); // 预览数据每秒 20 幅，和 settings.py 一致
+async function load(id){
+  if(frames[id])return;const s=(await api('wall/'+id)).join(''),d=new Uint8Array(s.length/2);
+  for(let i=0;i<d.length;i++)d[i]=parseInt(s.substr(i*2,2),16);frames[id]={d,n:d.length/168};
+}
+function sample(id){ // 颜色流动时前后两幅混合，看着才顺；形状跳动时直接换，不留残影
+  const f=frames[id];if(!f)return;
+  const at=phase*FPS%f.n,a=at|0,k=at-a,p=a*168,q=(a+1)%f.n*168;
+  for(let i=0;i<168;i+=3){
+    const jump=Math.max(Math.abs(f.d[q+i]-f.d[p+i]),Math.abs(f.d[q+i+1]-f.d[p+i+1]),Math.abs(f.d[q+i+2]-f.d[p+i+2]))>40;
+    for(let j=i;j<i+3;j++)cell[j]=jump?f.d[p+j]:f.d[p+j]+(f.d[q+j]-f.d[p+j])*k}
+  return cell;
+}
+const picture=(app,s)=>sample(s==='idle'?wallOf(app):mineOf(app,s)||wallOf(app)); // 这个软件在这个状态时，灯板此刻的样子
+function board(cv,c){
+  const g=cv.getContext('2d'),p=cv.width/8;g.clearRect(0,0,cv.width,cv.height);if(!c)return;
+  for(let k=0;k<56;k++){g.fillStyle=`rgb(${c[k*3]},${c[k*3+1]},${c[k*3+2]})`;g.fillRect(k%8*p+1,(k>>3)*p+1,p-2,p-2)}
+}
 function thumbs(){
   if(tab!=='walls')return;
-  for(const w of S.walls){const fs=frames[w.id];if(!w.cv||!fs)continue;const s=fs[Math.floor(phase)%fs.length],g=w.cv.getContext('2d');g.clearRect(0,0,160,140);
-    for(let k=0;k<56;k++){g.fillStyle='#'+s.substr(k*6,6);g.fillRect(k%8*20+1,(k>>3)*20+1,18,18)}}
+  for(const w of S.walls)if(w.cv)board(w.cv,sample(w.id));
+  for(const b of document.querySelectorAll('.when button'))board(b.firstChild,picture(who,b.dataset.when));
 }
 
 // ---- 动画 ----
 function animate(ts){
   requestAnimationFrame(animate);
-  const tick=ts/33|0,slow=ts/100|0;
-  if(animate.tick!==tick){animate.tick=tick;if(play||animate.still!==innerWidth+'x'+innerHeight){background(play?ts/1000:40);animate.still=play?'':innerWidth+'x'+innerHeight}}
-  if(animate.last!==slow){
-    phase+=play?Math.min(5,slow-(animate.last??slow))*S.look.speed:0;animate.last=slow;
-    if(play||slow%10===0)thumbs();if(!live)simulate(Math.floor(phase));
-  }
+  const gone=ts-(animate.at??0),size=innerWidth+'x'+innerHeight;if(gone<30)return; // 每秒约 30 幅
+  animate.at=ts;animate.n=(animate.n||0)+1;
+  if(play)phase+=Math.min(.5,gone/1000)*S.look.speed;
+  if(play||animate.still!==size){background(play?ts/1000:40);animate.still=play?'':size}
+  if(play||animate.n%30===0)thumbs();if(!live)simulate();
 }
 function motion(){document.body.classList.toggle('still',!play);$('#play').checked=play;document.cookie='lp_motion='+(play?1:0)+';max-age=31536000;samesite=strict'}
 function show(t){tab=t;for(const b of document.querySelectorAll('nav button'))b.classList.toggle('on',b.dataset.tab===t);$('#edit').hidden=t!=='edit';$('#walls').hidden=t!=='walls';if(t==='walls')thumbs()}
@@ -218,6 +258,7 @@ $('#play').onchange=()=>{play=$('#play').checked;motion()};
 $('#undo').onclick=()=>{keys=JSON.parse(history.pop());group=null;refresh();touch();say('已撤销')};
 $('#reset').onclick=()=>{group=null;change(()=>keys=structuredClone(S.defaults))};
 for(const b of document.querySelectorAll('nav button'))b.onclick=()=>show(b.dataset.tab);
+for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>S&&setBoard(!!b.value);
 $('#panel').onpointermove=e=>{const p=$('#panel'),r=p.getBoundingClientRect();p.style.setProperty('--mx',e.clientX-r.left+'px');p.style.setProperty('--my',e.clientY-r.top+'px')};
 addEventListener('keydown',e=>{if(e.ctrlKey&&e.code==='KeyZ'&&!e.target.matches('input,textarea')&&history.length){e.preventDefault();$('#undo').click()}});
 addEventListener('beforeunload',e=>{if(dirty)e.preventDefault()});
@@ -231,6 +272,5 @@ setInterval(()=>api('ping').catch(()=>{}),20000);
   try{const r=await fetch('/api/photo',{headers:{'X-Token':token}});device=Device($('#pad'),await createImageBitmap(await r.blob()));aura=Aura($('#aura'))}
   catch(e){say('设备图片显示不出来：'+e.message,'bad')}
   requestAnimationFrame(animate);listen();
-  {const id=wallOf(who);frames[id]=await api('wall/'+id)}
-  for(const w of S.walls)frames[w.id]??=await api('wall/'+w.id);
+  for(const id of[wallOf(who),...S.walls.filter(w=>w.cv).map(w=>w.id),...S.walls.map(w=>w.id)])await load(id); // 先读看得见的
 })();

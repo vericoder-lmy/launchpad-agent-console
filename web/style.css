@@ -47,6 +47,9 @@ main{--d:min(100dvh - 170px,100vw - 600px,860px);flex:1;display:flex;align-items
 .k.over{box-shadow:0 0 0 3px var(--hi)!important}
 .k.hit::after{content:"";position:absolute;inset:-3px;border:3px solid #fff;border-radius:11px;animation:hit .55s ease-out both}
 @keyframes hit{to{scale:1.75;opacity:0;border-color:var(--acc)}}
+/* 总览打开时，格子是三家的灯，名字平时藏起来 */
+#board.sum .k:not(.top,.side,:hover) span{opacity:0}
+#behind{margin-top:10px}
 #warn{margin:14px 0 0;color:var(--warn);text-align:center;width:var(--d)}#warn:empty{display:none}
 
 #panel{position:relative;width:402px;flex:none;max-height:var(--d);display:flex;flex-direction:column;border-radius:18px;background:var(--card);border:1px solid var(--line);box-shadow:0 30px 60px -24px #000;--mx:50%;--my:-200px}
@@ -56,6 +59,9 @@ main{--d:min(100dvh - 170px,100vw - 600px,860px);flex:1;display:flex;align-items
 #panel:hover::before,#panel:hover::after{opacity:1}
 #panel>div{padding:4px 20px 20px;overflow:auto;scrollbar-width:thin;scrollbar-color:rgba(176,108,245,.4) transparent;animation:rise .35s ease-out}
 @keyframes rise{from{opacity:0;translate:0 8px}}
+#panel>#mode{display:flex;align-items:center;gap:8px;padding:16px 20px 0;overflow:visible;animation:none;flex:none}
+#mode span{color:var(--dim);margin-right:auto}#mode button{padding:4px 12px;font-size:13px}
+#mode .on{border-color:var(--hi);background:rgba(176,108,245,.34);color:#fff;box-shadow:0 0 18px -4px rgba(176,108,245,.7)}
 nav{display:flex;gap:4px;margin:14px 20px 12px;padding:4px;border-radius:12px;background:rgba(0,0,0,.32)}
 nav button{flex:1;border:0;background:none;color:var(--dim)}
 nav .on{background:linear-gradient(120deg,#8a44d6,#b06cf5);color:#fff}
@@ -84,6 +90,13 @@ input[type=color]::-webkit-color-swatch-wrapper{padding:8px}input[type=color]::-
 .who button{display:grid;grid-template-columns:18px 1fr;gap:0 7px;align-items:center;text-align:left;padding:7px 8px;font-size:12.5px;line-height:1.4;min-width:0}
 .who .logo{width:18px;height:18px}.who small{grid-column:2;color:var(--dim);font-size:12px}
 .who .on{border-color:var(--hi);background:rgba(176,108,245,.3);color:#fff;box-shadow:0 0 18px -4px rgba(176,108,245,.7)}
+.when{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px;margin-top:10px}
+.when button{position:relative;display:grid;justify-items:center;padding:5px 5px 4px;font-size:12px;line-height:1.4;min-width:0;white-space:nowrap}
+.when canvas{width:100%;margin-bottom:4px;border-radius:5px;background:#0a0710;transition:opacity .2s}.when .same canvas{opacity:.35}
+.when b{font-weight:400}.when small{color:var(--dim);font-size:11px}
+.when .on{border-color:var(--hi);background:rgba(176,108,245,.3);color:#fff}
+.when .now::after{content:"";position:absolute;top:-4px;right:-4px;width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 2px #170e24}
+.line{display:flex;align-items:flex-start;gap:6px;margin-top:9px}.line .tip{flex:1}.line button{flex:none;padding:2px 9px;font-size:12px}.line .on{border-color:var(--hi);background:rgba(176,108,245,.34);color:#fff}
 .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px 11px;margin-top:14px}
 .w{position:relative;min-width:0}
 .w canvas{display:block;width:100%;border-radius:9px;background:#0a0710;cursor:pointer;box-shadow:0 0 0 1px var(--line);transition:box-shadow .2s,translate .2s}

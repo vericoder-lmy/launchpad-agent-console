@@ -3,24 +3,34 @@
 把闲置的 Novation Launchpad Mini MK3 变成 AI 控制台：看灯知道每个会话在干什么，按键切换、批准、说话、发送。
 支持 **Codex**、**Claude 桌面版**、**Antigravity**。不拆机，不刷固件，退出程序后它还是一台普通的 Launchpad。
 
-*Turn an idle Launchpad Mini MK3 into a control surface for Codex, Claude Desktop and Antigravity on Windows: session status lights, approve / deny, dictation, send, and 35 animated wallpapers. No firmware changes. The docs and the interface are in Chinese.*
+*Turn an idle Launchpad Mini MK3 into a control surface for Codex, Claude Desktop and Antigravity on Windows: session status lights, approve / deny, dictation, send, and 63 animated wallpapers that can follow what each AI is doing. No firmware changes. The docs and the interface are in Chinese.*
 
 ![把 Launchpad 变成 AI 控制台](docs/hero.jpg)
 
 ## 能做什么
 
-- **会话灯**：8 个会话一人一盏灯。白是空闲，蓝是干活中，绿是做完了，橙是等你批准，红是出错。按一下跳过去。
+- **会话灯**：8 个会话一人一盏灯。白是空闲，彩色渐变是干活中，绿是做完了，橙是等你批准，红是出错。按一下跳过去。
 - **批准和拒绝**：绿键要按住才批准，Codex 是 0.5 秒，危险命令 1.5 秒；红键短按拒绝。Codex 的完整命令会先显示在屏幕上。程序绝不自动批准。
 - **切换软件**：按键跟随眼前的窗口，也有三个键直接切到 Codex、Claude、Antigravity。
+- **三家总览**：整块灯板同时显示三家 AI。每家两排，上排是厂家的颜色，干活时有白光走过，等你批准时闪烁；下排是每个会话的状态，按一下跳过去。
 - **语音**：在 AI 软件里用它自带的听写，在其他软件里用 Windows 语音输入。
 - **强制发送**：不管在哪个软件，按一下就是回车。AI 正在等批准时不发，免得误批准。
 - **推理强度**：轻度、中、高、极高、Ultra，五个键直达（Codex）。
-- **35 款动态壁纸**：可以统一，也可以每个软件用自己的。
+- **63 款动态壁纸**：可以统一，也可以每个软件用自己的，还可以跟着状态换：干活中、做完了、等你批准、出错，各用一款。
+- **三套主题**：每个 AI 有一个自己的主角来演所有状态。Codex 是那颗球，Claude 是像素小人，Antigravity 是彩色拱形，网页上一键换整套。
+- **流畅**：每秒 40 帧，间隔均匀，不会一顿一顿。
 - **网页设置**：80 个键的功能和颜色都能改，网页上的灯和设备同步，改完马上生效。
+- **托盘图标**：打开设置、切换总览、自检、重启，也可以设成开机自动启动。
 
 ![网页设置](docs/web_keys.jpg)
 
-![35 款壁纸](docs/walls.png)
+![给每个软件的每个状态选壁纸](docs/web_walls.jpg)
+
+![三家总览](docs/overview.png)
+
+![三套状态主题](docs/walls_sets.png)
+
+![63 款壁纸](docs/walls.png)
 
 ## 需要什么
 
@@ -37,7 +47,8 @@
 3. 双击 `自检.bat`，它会逐项检查，有问题会说明怎么处理。
 4. 双击 `启动.cmd`，灯亮起来就好了。停止用 `停止.cmd`。
 5. 想用按键批准 Codex 的请求：在这个文件夹里运行 `python install.py`，再到 Codex 的 **设置 > Hooks** 里信任它。
-6. 改按键、换壁纸：双击 `网页设置.bat`。
+6. 改按键、换壁纸：点任务栏右下角的紫色九宫格图标，或者双击 `网页设置.bat`。右键点图标可以自检、重启、退出，也可以打开开机自动启动。
+7. 想同时看三家 AI 的工作情况：在设置网页的「灯板显示」里选「三家总览」。按左下角第 4 个键也能打开，按住 1 秒回到壁纸。
 
 以管理员身份运行的软件收不到普通程序的按键，需要时改用 `管理员启动.cmd`。
 每个键的说明、语音和常见问题见 [使用说明.md](使用说明.md)。
@@ -47,7 +58,7 @@
 | 功能 | Codex | Claude 桌面版 | Antigravity |
 |---|---|---|---|
 | 会话列表和跳转 | 有 | 有 | 有 |
-| 会话状态灯 | 全部状态 | 只区分当前和其他 | 干活中、做完未看、等批准 |
+| 会话状态灯、状态壁纸 | 全部状态 | 当前会话：干活中、做完未看、等批准；离开时在干活的继续亮 ¹ | 干活中、做完未看、等批准 |
 | 批准 / 拒绝 | 有，带屏幕提示 | 有 ¹ | 有 ¹ |
 | 语音、发送、停止、新会话 | 有 | 有 ¹ | 有 ¹ |
 | 推理强度 | 有 | 没有 | 没有 |
@@ -63,7 +74,7 @@ Launchpad  <-- USB MIDI -->  main.py  -->  Codex / Claude / Antigravity
 ```
 
 - **按键**：设备切到编程模式后，按下第 81 号键会发来 `90 51 7F`（按下、键号、力度）。
-- **灯**：每盏灯用红、绿、蓝三个 0～127 的数控制，例如 `F0 00 20 29 02 0D 03  03 51 7F 00 00  F7` 把第 81 号灯点成红色。每秒约 20 帧，只发送变了颜色的灯。
+- **灯**：每盏灯用红、绿、蓝三个 0～127 的数控制，例如 `F0 00 20 29 02 0D 03  03 51 7F 00 00  F7` 把第 81 号灯点成红色。每秒 40 帧，只发送变了颜色的灯。
 - **Codex 的状态**来自本机会话记录（只读），批准用官方的 hook。
 - **Claude 和 Antigravity** 通过 Windows 的界面自动化读取会话列表和按钮，按名字定位，不靠坐标。
 

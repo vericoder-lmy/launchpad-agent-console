@@ -24,7 +24,8 @@ import install            # noqa: E402
 import keymap             # noqa: E402
 import main as m          # noqa: E402
 import pad                # noqa: E402
-from codex_watch import DONE, ERROR, IDLE, WORK, Watcher  # noqa: E402
+import tray               # noqa: E402
+from codex_watch import DONE, ERROR, IDLE, UNKNOWN, WORK, Session, Watcher  # noqa: E402
 
 EFFORT_KEYS = [49, 59, 69, 79, 89]
 REAL_BLOCKED, REAL_MIC = actions.blocked, actions.mic
@@ -60,7 +61,7 @@ class Base(unittest.TestCase):
         con.execute("insert into threads values('sub','','guardian','','',999,0,'{\"subagent\":1}','','')")
         con.commit()
         con.close()
-        self.w = Watcher(self.home / "slots.json", self.home)
+        self.w = Watcher(self.home)
         self.w.refresh()
         self.w.poll()
 
@@ -92,16 +93,38 @@ class WatchTest(Base):
         self.add(0, event("task_started") + event("turn_aborted"))
         self.assertEqual(s.light, IDLE)
 
-    def test_slots_fixed(self):
-        con = sqlite3.connect(self.home / "state_5.sqlite")
-        con.execute("update threads set updated_at=500 where id=?", (SID + "2",))
-        con.commit()
-        con.close()
-        self.w.refresh()
-        self.assertEqual(self.w.slots[2].id, SID + "2")
-        again = Watcher(self.home / "slots.json", self.home)
+    def test_slots_recent(self):
+        """最近发过消息的排最前；Codex 自己干活、有请求等批准时不换位置。"""
+        def order(sql="", *args):
+            con = sqlite3.connect(self.home / "state_5.sqlite")
+            if sql:
+                con.execute(sql, args)
+            con.commit()
+            con.close()
+            self.w.refresh()
+            self.w.poll()
+            return "".join(s.id[-1] if s else "." for s in self.w.slots)
+        touch = "update threads set updated_at=? where id=?"
+        self.assertEqual(order(), "012.....")
+        self.assertEqual(order(touch, 500, SID + "2"), "012.....")          # 只是有动静，没发新消息
+        self.add(1, event("task_started"))
+        self.assertEqual(order(), "102.....")
+        self.add(1, event("task_complete"))
+        self.add(2, event("task_started"))
+        self.w.slots[0].waiting = True
+        self.assertEqual(order(), "102.....")                               # 等批准：先不动
+        self.w.slots[0].waiting = False
+        self.assertEqual(order(), "210.....")
+        add = "insert into threads values(?,'','新','','',?,0,'vscode','m1','high')"
+        self.assertEqual(order(add, SID + "3", 900), "3210....")            # 新会话排最前
+        for i, at in ((4, 901), (5, 902), (6, 903), (7, 904)):
+            got = order(add, SID + str(i), at)
+        self.assertEqual(got, "76543210")
+        self.assertEqual(order(add, SID + "8", 905), "87654321")            # 满了：换掉最久没用的
+        self.assertEqual(order("delete from threads where id=?", SID + "8"), "76543210")    # 补回来的旧会话排最后
+        again = Watcher(self.home)
         again.refresh()
-        self.assertEqual([s and s.id for s in again.slots], [s and s.id for s in self.w.slots])
+        self.assertEqual(again.slots[0].id, SID + "7")
 
 
 class InstallTest(unittest.TestCase):
@@ -278,6 +301,94 @@ class FlowTest(Base):
         self.spin(.1)
         self.assertNotIn(18, self.app.breath)
 
+    def test_overview(self):
+        """三家总览：按第 4 个键进出；每家上排是厂家、下排是会话；按会话跳过去，按厂家调到前台。"""
+        app, desk = self.app, self.app.desk
+        desk.view["claude"] = apps.View(("甲", "乙"), 0, (WORK, IDLE), False, False, WORK)
+        desk.view["antigravity"] = apps.View(tuple("丙丁戊己"), 0, ("wait", IDLE, IDLE, DONE), True, True, "wait")
+        self.assertEqual((app.keys[14]["action"], app.keys[18]["action"]), ("overview", "force_send"))
+        self.key(14)
+        self.key(14, False)
+        self.spin(.1)
+        self.assertTrue(app.board and desk.both)
+        app.breath.clear()
+        rows = {}
+        for k in range(120):                            # 看 6 秒：每一排亮过的样子
+            f = app.frame(100 + k / 20)
+            app.phase = k / 20
+            for r in range(8):
+                rows.setdefault(r, []).append([f[(8 - r) * 10 + c][1:] for c in range(1, 9)])
+        lit = lambda r: {sum(any(c) for c in x) for x in rows[r]}
+        self.assertEqual([lit(r) for r in range(8)], [{8}, {3}, {0}, {8}, {2}, {0}, {0, 8}, {4}])       # Codex 闲着；Claude 干活；Antigravity 等批准
+        self.assertEqual([c for c in range(8) if any(rows[7][0][c])], [0, 1, 2, 3])  # 最下面一排也全是会话
+        self.assertEqual(len({x.index(max(x, key=sum)) for x in rows[3]}), 8)       # 白光走过每一格
+        self.assertFalse(any(len(set(c)) == 1 for x in rows[0] for c in x))         # 闲着时没有白光，一直是自己的颜色
+        for num, want in ((41, ("claude", "jump", 0, 41)), (51, ("claude", "front", None, 51)), (43, None), (61, None), (35, None), (16, None),
+                          (81, ("codex", "front", None, 81)), (28, ("antigravity", "front", None, 28)), (11, ("antigravity", "jump", 0, 11)),
+                          (13, ("antigravity", "jump", 2, 13)), (14, ("antigravity", "jump", 3, 14)), (15, None), (18, None)):
+            self.key(num)
+            self.key(num, False)
+            self.spin(.05)
+            self.assertEqual(None if desk.jobs.empty() else desk.jobs.get()[:4], want, num)
+        self.key(72)
+        self.spin(.05)
+        self.assertEqual(self.opened, [app.watcher.slots[1].id])
+        desk.view["claude"] = apps.View(("甲",), None, (IDLE,), False, False, DONE)      # 做完的会话不在列表里：上排变绿
+        self.assertTrue(all(g > r and g > b for _, r, g, b in (app.frame(9)[51 + i] for i in range(8))))
+        actions.press.assert_not_called()               # 总览里最右边那格也不是「强制发送」
+        self.assertTrue(app.board)                      # 短按第 4 格是跳到会话，按住 1 秒才回到壁纸
+        self.key(14)
+        self.spin(.5)
+        self.assertTrue(app.board)
+        self.spin(until=lambda: not app.board)
+        self.key(14, False)
+        self.spin(.05)
+        self.assertFalse(app.board or desk.both or app.leave)
+        self.assertTrue(desk.jobs.empty())
+        for num, name in ((11, "codex"), (12, "claude"), (13, "antigravity")):      # 回到壁纸后还是切换软件
+            self.key(num)
+            self.key(num, False)
+            self.spin(.05)
+            self.assertEqual(desk.jobs.get()[:4], (name, "front", None, num))
+        app.breath.clear()
+        self.assertEqual(app.frame(5)[45], app._wall(5, None).get(45, m.OFF))
+
+    def test_overview_from_pc(self):
+        """总览在电脑上开关：网页存下设置，灯板跟着换；托盘和灯板上的键也改同一个设置，重启后还记得。"""
+        import settings
+        app, wp = self.app, m.wp
+        app.store = self.home / "look.json"
+        app.save()
+        for on in (True, False, True):
+            with mock.patch.object(settings, "LOOKFILE", app.store):
+                self.assertEqual(settings.set_look({"board": on})["board"], on)
+            app.storestamp = None                       # 不等文件时间变
+            app._reload()
+            self.assertEqual((app.board, app.desk.both, app.snapshot()["board"]), (on, on, on))
+        app.command("board")
+        self.assertEqual((app.board, wp.load_look(app.store)["board"]), (False, False))
+        self.key(14)
+        self.spin(.05)
+        self.assertEqual((app.board, app.desk.both, wp.load_look(app.store)["board"]), (True, True, True))
+        app.look["brightness"] = 50
+        app.save()
+        self.assertTrue(wp.load_look(app.store)["board"])
+
+    def test_overview_wait(self):
+        """总览里 Codex 等批准：厂家那排跟着闪；危险命令闪红。按住批准时换成绿色填满。"""
+        self.key(14)
+        self.start("rm -rf build")
+        self.spin(until=self.a.pending)
+        self.spin(.1)
+        f = self.app.frame(100.1)                       # 闪烁里亮着的那半
+        self.assertTrue(f[81][1] > 60 and f[81][2] < 10, f[81])
+        self.assertFalse(any(self.app.frame(100.6)[81][1:]))
+        self.app.hold = (self.app.current(), 100)
+        self.assertNotEqual(self.app.frame(100.7)[61], m.OFF)
+        self.app.hold = None
+        self.key(93)
+        self.assertEqual(self.behavior(), "deny")
+
     def test_force_send(self):
         """强制发送：在别的软件里直接回车；眼前的 AI 软件在等批准时不发，免得变成批准。"""
         self.assertEqual(self.app.keys[18]["action"], "force_send")
@@ -305,6 +416,25 @@ class FlowTest(Base):
         actions.press.assert_called_once_with("enter")
         self.key(93)
         self.assertEqual(self.behavior(), "deny")
+
+    def test_shortcut_while_asking(self):
+        """眼前的 Claude、Antigravity 在等批准时，回车和 Esc 结尾的通用快捷键也不发。"""
+        self.app.keys[21] = keymap.entry("shortcut_any", "enter")
+        self.app.keys[22] = keymap.entry("shortcut_any", "ctrl+b")
+        for name in ("claude", "antigravity"):
+            self.app.desk.view[name] = apps.View(("a",), 0, ("wait",), True, True, "wait")
+            with mock.patch.object(actions, "front_exe", lambda: apps.EXE[name]):
+                self.key(21)
+                self.spin(.1)
+                actions.press.assert_not_called()
+                self.key(22)                                # 别的快捷键照发
+                self.spin(.1)
+                actions.press.assert_called_once_with("ctrl+b")
+                actions.press.reset_mock()
+            self.key(21)                                    # 人在别的软件里：照发
+            self.spin(.1)
+            actions.press.assert_called_once_with("enter")
+            actions.press.reset_mock()
 
     def test_stuck_notice(self):
         """灯板卡住要告诉用户。"""
@@ -354,7 +484,9 @@ class FlowTest(Base):
 
     def test_wallpaper(self):
         self.app.store = self.home / "look.json"
-        ids = [w[0] for w in m.wp.WALLS]
+        ids = m.wp.ROUND                                # 状态壁纸默认不轮到
+        acts = {w for s in m.wp.SETS.values() for k, w in s.items() if k != "idle"}
+        self.assertEqual((len(ids), {i for i in m.wp.BY_ID if m.wp.BY_ID[i][2] != "状态"} - set(ids)), (40, acts))
         self.key(96)
         self.spin(0.1)
         saved = json.loads(self.app.store.read_text())
@@ -399,15 +531,170 @@ class FlowTest(Base):
         wp.save_look(app.store, {"split": 1, "apps": {"claude": "没有", "codex": [], "x": "gem", "antigravity": "sea"}})
         self.assertEqual({k: wp.load_look(app.store)[k] for k in ("split", "apps")}, {"split": False, "apps": {"antigravity": "sea"}})
 
+    def test_walls_per_state(self):
+        """每个软件的每个状态可以用自己的壁纸。"""
+        app, wp = self.app, m.wp
+        app.store = self.home / "look.json"
+        base = {"wallpaper": "gem", "enabled": ["gem", "sea"], "split": True, "apps": {"claude": "sea"},
+                "states": {"codex": {"work": "ring", "done": "check"}, "claude": {"work": "claude3"}}}
+
+        def use(**new):
+            wp.save_look(app.store, {**base, **new})
+            app.storestamp = None
+            app._reload()
+            app.peek = []
+
+        def shown(now=None, req=None):
+            """正在显示的壁纸；整块变色时返回那个颜色。"""
+            with mock.patch.object(wp, "render", return_value={}) as r:
+                f = app._wall(time.monotonic() if now is None else now, req)
+            return r.call_args.args[0] if r.called else next(iter(f.values()))
+        use()
+        self.assertEqual(shown(), "gem")
+        self.add(0, event("task_started"))
+        self.assertEqual(shown(), "ring")
+        self.add(1, event("task_started") + event("task_complete"))
+        self.assertEqual((app.doing(time.monotonic()), shown()), ([WORK, DONE], "ring"))     # 还有在干活的，先显示干活中
+        app.switch_wall(1)                              # 换的是眼前这一格，平时的不变；这时状态壁纸也能轮到
+        look = wp.load_look(app.store)
+        self.assertEqual((look["states"]["codex"], look["wallpaper"]), ({"work": "glass", "done": "check"}, "gem"))
+        self.add(0, event("task_complete"))
+        self.assertEqual(shown(), "check")
+        app.front = "codex"                             # 正看着：至少显示 8 秒，然后变回平时
+        now = time.monotonic()
+        self.assertEqual([shown(now + s) for s in (0, apps.SEEN - 1, apps.SEEN + 1)], ["check", "check", "gem"])
+        self.assertEqual(self.w.slots[0].light, DONE)   # 会话灯不受影响，还是绿的
+        app.front = None                                # 没在看：一直显示
+        self.assertEqual(shown(now + 999), "check")
+        app._noted(now + 999)
+        self.assertEqual(shown(now + 999), "check")
+        app.front = "codex"                             # 去看过一次，之后再离开也不冒出来；会话灯还是绿的
+        app._noted(now + 1)
+        self.assertEqual(shown(now + 1), "check")       # 刚做完就在看：先亮够 8 秒
+        app._noted(now + apps.SEEN + 1)
+        app.front = None
+        self.assertEqual((shown(now + 999), self.w.slots[0].light), ("gem", DONE))
+        self.add(1, event("task_started") + event("task_complete"))             # 又做完一次，重新出现
+        self.assertEqual(shown(), "check")
+        self.add(0, event("task_started") + event("error"))
+        self.assertEqual((app.doing(now)[0], shown()), (ERROR, "check"))        # 出错没选壁纸，看下一个状态
+
+        # 等批准：没选就是橙色，选了就用选的，危险命令总是红的
+        safe, risky = mock.Mock(danger=""), mock.Mock(danger="会删东西")
+        self.assertEqual(shown(req=safe), "flash")
+        red = shown(req=risky)
+        self.assertTrue(red[1] > 0 and red[2] == red[3] == 0, red)
+        use(states={**base["states"], "codex": {"wait": "ask"}})
+        self.assertEqual(shown(req=safe), "ask")
+        self.assertEqual(shown(req=risky)[2:], (0, 0))
+        app.set_mode("claude")
+        self.assertEqual(shown(req=safe), "ask")        # 在 Claude 里时，Codex 来了请求也提醒
+        self.assertEqual(shown(), "sea")
+        app.desk.view["claude"] = apps.View(("a",), 0, (WORK,), state=WORK)
+        self.assertEqual(shown(), "claude3")
+        app.desk.view["claude"] = apps.View(("a",), 0, ("wait",), True, True, "wait")
+        self.assertEqual(shown(), "flash")              # Claude 没选，还是橙色闪
+        use(split=False)
+        app.desk.view["claude"] = apps.View(("a",), 0, (WORK,), state=WORK)
+        self.assertEqual(shown(), "gem")                # 统一壁纸时不分状态
+
+        # 网页里新选的，先在灯板上显示几秒
+        use()
+        app.desk.view["claude"] = apps.View()
+        wp.save_look(app.store, {**base, "states": {"claude": {"work": "snake", "done": "boom"}, "codex": base["states"]["codex"]}})
+        app.storestamp = None                           # 两次保存太近时，文件时间可能一样
+        now = time.monotonic()
+        app._reload()
+        self.assertEqual([shown(now + s) for s in (.5, m.PEEK + .5, m.PEEK * 2 + .5)], ["snake", "boom", "sea"])
+
+        # 乱写的设置不会带进来
+        wp.save_look(app.store, {"split": True, "states": {"claude": {"error": "cross", "work": "没有", "done": ["x"], "wait": "ask"}, "x": {}, "codex": 3}})
+        self.assertEqual(wp.load_look(app.store)["states"], {"codex": {}, "claude": {"wait": "ask"}, "antigravity": {}})
+        used = [w for s in wp.SETS.values() for w in s.values()]
+        self.assertEqual(len(used), len(set(used)))     # 每家一套，互不重复，都放在自己的分类里
+        for a, s in wp.SETS.items():
+            self.assertEqual({"idle": s["idle"], **wp.clean_states(a, s)}, s)
+            self.assertEqual((set(s), {wp.BY_ID[w][2] for w in s.values()}), ({"idle", *wp.STATES[a]}, {apps.NAMES[a]}))
+
+    def test_smooth(self):
+        """动画自然：画灯的节拍均匀；形状跳动时直接换，不留残影；没有一晃而过的格子。"""
+        app = self.app
+        speed, step = 1.5, m.FRAME
+        for w in m.wp.WALLS:
+            if w[2] not in (*m.wp.BRANDS, "状态") or w[0] == "flash":
+                continue
+            f = [m.wp.render(w[0], k * step * speed, .6) for k in range(int(w[4] / speed / step))]
+            for n in f[0]:                              # 放 1.5 倍时，每次亮和每次灭都不短于 0.09 秒
+                on = [any(x[n][1:]) for x in f]
+                at = [k for k in range(1, len(f)) if on[k] != on[k - 1]]
+                self.assertGreater(min([b - a for a, b in zip(at, at[1:])], default=9) * step, .09, (w[0], n))
+        app.store = self.home / "look.json"
+        with mock.patch.object(app, "current", return_value=None):
+            for wall in ("codex1", "cross"):            # 换壁纸时下一帧就是新画面
+                app.look["wallpaper"] = wall
+                app.phase_at = None
+                got = app._wall(5, None)
+                self.assertEqual(got, m.wp.render(wall, app.phase, app.cfg["wallpaper_brightness"]))
+        at, clock = [], [time.monotonic()]              # 用假时钟：主循环每次晚 1~5 毫秒，画灯仍然每秒 40 次
+        with mock.patch.object(self.pad, "show", lambda f: at.append(clock[0])), \
+                mock.patch.multiple(m.time, monotonic=lambda: clock[0], perf_counter=lambda: clock[0]):
+            for k in range(1000):
+                clock[0] += .001 + k % 5 / 1000
+                app.tick()
+        gaps = [b - a for a, b in zip(at[1:], at[2:])]
+        exact, off = m.Clock(), []
+        for _ in range(300):                            # 精确时钟：不倒退，和系统时钟始终相差不到 0.05 秒
+            off.append((exact(), time.monotonic()))
+        self.assertTrue(all(b[0] >= a[0] for a, b in zip(off, off[1:])) and all(abs(a - b) < .05 for a, b in off))
+        self.assertTrue(max(gaps) < m.FRAME + .006 and abs(sum(gaps) / len(gaps) - m.FRAME) < .001, (min(gaps), max(gaps), len(at)))
+
+    def test_paint(self):
+        """主循环卡住时灯照样在动；偶尔一帧出错不要紧，也不写日志。"""
+        at, count, real, quit = [], iter(range(9999)), self.app.frame, threading.Event()
+
+        def frame(now):
+            if next(count) in (4, 5, 9):
+                raise IndexError
+            return real(now)
+        with mock.patch.object(self.pad, "show", at.append), mock.patch.object(self.app, "frame", frame), self.assertNoLogs():
+            t = threading.Thread(target=self.app.paint, args=(quit,), daemon=True)
+            t.start()
+            time.sleep(1)                   # 主循环在等硬盘
+            quit.set()
+            t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(15 < len(at) <= 41, len(at))
+        s = Session("x")
+        s.state, s.loading = WORK, True     # 刚打开的会话还在翻旧记录
+        self.assertEqual(s.light, IDLE)
+
     def test_all_walls(self):
-        for wall, _, _, fn, period in m.wp.WALLS:
+        for wall, _, family, fn, period in m.wp.WALLS:
             for k in range(40):
                 for light in m.wp.render(wall, k * period / 40, 1).values():
                     self.assertTrue(all(0 <= v <= 127 for v in light[1:]), wall)
-            end = 1 if wall == "codex2" else 1 - 1e-9     # 代码流是一行一行跳的，比较跳过之后的样子
+            end = 1 if wall in ("codex2", "claude3", "anti2") or family == "状态" or wall not in m.wp.ROUND else 1 - 1e-9     # 这几款是一格一格跳的，比较跳过之后的样子
             for x in range(8):                          # 首尾无缝
                 for a, b in zip(fn(x, 3, 0), fn(x, 3, end)):
                     self.assertLess(abs(a - b), 3, wall)
+        brand = [w[0] for w in m.wp.WALLS if w[2] in m.wp.BRANDS]
+        self.assertEqual((len(brand), len(m.wp.WALLS)), (25, 63))
+        self.assertEqual({len([n for n, v in m.wp.render("flash", k / 10, 1).items() if v[1] > 20]) for k in range(80)}, {56})
+        for k in range(200):                        # 终端的光标两格一起亮、一起灭
+            f = m.wp.render("codex4", k * 8 / 200, 1)
+            self.assertEqual(f[36], f[37])
+        for wall in brand + [w[0] for w in m.wp.WALLS if w[2] == "状态" and w[0] != "flash"]:                          # 亮的格子都要够亮，其余全黑；标志停在原地
+            still = wall in ("codex1", "claude1", "anti1", "codex_run", "codex_ok", "codex_ask", "codex_fail")
+            f = [{n: max(v[1:]) for n, v in m.wp.render(wall, k * m.wp.BY_ID[wall][4] / 200, 1).items() if any(v[1:])} for k in range(200)]
+            self.assertGreater(min(min(v.values()) for v in f if v), 55, wall)
+            self.assertLess(max(map(len, f)), 45, wall)
+            self.assertTrue(not still or len({frozenset(v) for v in f}) == 1, wall)
+            corners = {11, 12, 17, 18, 21, 28, 61, 68, 71, 72, 77, 78}       # 球外面的四个角
+            self.assertTrue(wall != "codex1" or all(len(v) == 44 and not corners & set(v) for v in f))
+        for s in range(0, 360):                     # 小人左右不动，两脚着地或整个跳起
+            f = {n for n, v in m.wp.render("claude2", s / 10, 1).items() if any(v[1:])}
+            self.assertEqual(len(f), 28)
+            self.assertIn({n % 10 for n in f if n // 10 == min(n // 10 for n in f)}, ({2, 3, 6, 7},))
         old = self.home / "old.json"
         old.write_text('{"wallpaper": 2, "brightness": 50}')
         self.assertEqual(m.wp.load_look(old)["wallpaper"], "star")
@@ -446,6 +733,11 @@ class FlowTest(Base):
             self.assertEqual(call("/api/look", {"wallpaper": "fire", "app": "word"})[0], 400)
             self.assertEqual(m.wp.load_look(settings.LOOKFILE)["apps"], {"claude": "fire"})
             self.assertEqual(m.wp.load_look(settings.LOOKFILE)["wallpaper"], "sea")
+            for body, code in (({"app": "claude", "states": {"work": "snake"}}, 200), ({"app": "claude", "states": {"error": "cross"}}, 400),
+                               ({"app": "word", "states": {}}, 400), ({"states": {}}, 400), ({"app": "claude", "states": []}, 400),
+                               ({"app": "codex", "states": {"error": "没有"}}, 400), ({"app": "codex", "states": {"error": "cross"}}, 200)):
+                self.assertEqual(call("/api/look", body)[0], code, body)
+            self.assertEqual(m.wp.load_look(settings.LOOKFILE)["states"], {"codex": {"error": "cross"}, "claude": {"work": "snake"}, "antigravity": {}})
 
             # 真机照片和实时灯光
             self.assertEqual(call("/api/photo", token="x")[0], 403)
@@ -590,7 +882,7 @@ class FlowTest(Base):
         with mock.patch.object(actions, "is_admin", return_value=True), mock.patch.object(actions.subprocess, "Popen") as p, \
                 mock.patch.object(actions.os, "startfile") as s:
             self.assertTrue(actions.open_target("https://example.com"))
-            p.assert_called_once_with(["explorer.exe", "https://example.com"])
+            p.assert_called_once_with('explorer.exe "https://example.com"')
             s.assert_not_called()
 
     def test_blocked(self):
@@ -630,7 +922,7 @@ class FlowTest(Base):
         self.key(94)
         self.spin(0.6)
         self.assertEqual(jobs(), [])            # 不到 1 秒不批准
-        self.spin(0.6)
+        self.spin(until=self.app.desk.jobs.qsize)
         self.assertEqual(jobs(), [("antigravity", "approve", None)])
         self.key(94, False)
         self.spin(0.1)
@@ -704,6 +996,7 @@ class FlowTest(Base):
         self.assertEqual([n for n in EFFORT_KEYS if self.pad.frame[n][3] > 50], [49, 59, 69, 79])
         self.key(89)
         self.spin(until=lambda: self.app.missing and quiet())
+        self.spin(until=lambda: self.pad.frame[89] == m.OFF)
         self.assertEqual(self.pad.frame[89], m.OFF)
         self.assertIsNone(self.app.target)
 
@@ -822,13 +1115,58 @@ class TestApps(unittest.TestCase):
                 mock.patch.object(desk, "links", lambda *a: [("a", None), ("b", None)]):
             with ask(B("Allow once"), B("Deny")):
                 v = desk.read("claude")
-                self.assertEqual((v.waiting, v.pending, v.lights), (False, True, (IDLE, IDLE)))
+                self.assertEqual((v.waiting, v.pending, v.lights), (False, True, (WORK, IDLE)))     # 刚问的 2 秒内算干活中
                 desk.asked -= apps.HOLD
                 v = desk.read("claude")
                 self.assertEqual((v.waiting, v.lights), (True, ("wait", IDLE)))
             with ask():
-                self.assertEqual(desk.read("claude")[3:], (False, False))
+                self.assertEqual(desk.read("claude")[3:5], (False, False))
                 self.assertIsNone(desk.asked)
+
+    def test_claude_working(self):
+        """Claude 有停止回答的按钮就是干活中，消失 2 秒是做完了，看过 8 秒后回到平时。"""
+        class B:
+            CurrentIsEnabled = 1
+            def __init__(self, name): self.CurrentName = self.CurrentClassName = name
+        desk, clock, front, lights = apps.Desk(start=False), [100.0], [False], [()]
+
+        def read(*names, at="a", after=1):
+            clock[0] += after
+            with mock.patch.object(desk, "_all", lambda h, k: [B(n) for n in names]), \
+                    mock.patch.object(desk, "links", lambda *a: [("a", None), ("b", None)]), \
+                    mock.patch.object(apps.time, "monotonic", lambda: clock[0]), \
+                    mock.patch.multiple(actions, _window=lambda *a: 1, title=lambda h: at + " — Claude", is_front=lambda *a: front[0]):
+                v = desk.read("claude")
+            self.assertEqual(v.state, v.lights["ab".index(at)])
+            lights[0] = v.lights
+            return v.state
+        for name in ("Stop response", "Stop Claude response", "Stop Claude’s reply", "Stop Claude's response Esc", "停止回复"):
+            self.assertEqual(read(name), WORK, name)
+        for name in ("Stop", "停止", "Stop dictation", "Stopped working", "Stop recording", "Stop response"):
+            self.assertEqual(bool(apps.BUSY.match(name)), name == "Stop response", name)
+        self.assertEqual([read(), read(), read(after=60)], [WORK, DONE, DONE])      # 没在看，一直算没看过
+        front[0] = True
+        self.assertEqual(read(), IDLE)
+        self.assertEqual([read("Stop response"), read(after=3), read(after=7), read(after=2)], [WORK, DONE, DONE, IDLE])
+
+        # 离开时还在干活的会话，灯继续亮；几个可以同时亮
+        both = lambda *names, at="a", after=1: (read(*names, at=at, after=after), lights[0])[1]
+        self.assertEqual(both("Stop response"), (WORK, IDLE))
+        self.assertEqual(both(at="b"), (WORK, IDLE))
+        self.assertEqual([both("Stop response", at="b") for _ in range(2)], [(WORK, WORK)] * 2)
+        self.assertEqual(both("Stop response", after=5), (WORK, WORK))
+        self.assertEqual(both("Stop response"), (WORK, WORK))
+        self.assertEqual([both(at="b", after=5), both(at="b", after=3)], [(WORK, WORK), (WORK, DONE)])          # 回来先等 2 秒再算做完
+        self.assertEqual(both(at="b", after=apps.STALE), (UNKNOWN, IDLE))        # 太久没打开，不知道做完没有
+        self.assertEqual([both(), both(after=3), both(after=9)], [(WORK, IDLE), (DONE, IDLE), (IDLE, IDLE)])
+        both("Stop response")
+        self.assertEqual([both("Stop response", at="b"), both(at="b"), both(at="b", after=3)], [(WORK, WORK), (WORK, IDLE), (WORK, IDLE)])   # 刚切过来，按钮还是上一个会话的
+        self.assertEqual(both(at="b", after=apps.FORGET), (IDLE, IDLE))
+        hit = []
+        with mock.patch.object(desk, "_all", lambda h, k: [B("Stop"), B("Stop response")]), \
+                mock.patch.object(desk, "_invoke", lambda b: hit.append(b.CurrentName)):
+            desk._stop("claude", 1)
+        self.assertEqual(hit, ["Stop response"])
 
     def test_db(self):
         with tempfile.TemporaryDirectory() as d:
@@ -858,6 +1196,13 @@ class TestApps(unittest.TestCase):
             self.assertEqual((put("RUNNING", 0), db.since), (WORK, {}))
             self.assertEqual(put("RUNNING", 1), WORK)                       # 重新计时
             put("IDLE", 0)
+            self.assertEqual((db.light("a", seen=True), db.news(True), db.news(False)), (DONE, [DONE], [DONE]))     # 刚做完，看着也先亮几秒
+            db.done["1"] -= apps.SEEN
+            self.assertEqual((db.news(False), db.news(True), db.news(False), db.lights()), ([DONE], [IDLE], [IDLE], [DONE]))   # 看过一次就不再提醒
+            put("RUNNING", 0)
+            put("IDLE", 0)
+            self.assertEqual(db.news(False), [DONE])                        # 又做完一次，重新提醒
+            db.done["1"] -= apps.SEEN
             self.assertEqual(db.light("a", seen=True), IDLE)
             self.assertEqual(db.light("a"), IDLE)
 
@@ -872,12 +1217,134 @@ class TestFlame(unittest.TestCase):
             self.assertLess(len(off["fire"] ^ off["flame"]), 12, s)
 
 
+class TestTray(Base):
+    def test_words(self):
+        self.assertEqual([tray.words(*x) for x in ((True, False, "claude"), (False, False, "codex"), (False, True, "codex"))],
+                         ["已连接，正在控制 Claude", "没有连接灯板", "灯板卡住了：把 USB 线拔下，等 3 秒再插回"])
+
+    def test_clicks(self):
+        """左键打开网页，双击只算一次；右键菜单的文字和顺序；状态变了才更新图标。"""
+        with mock.patch.object(tray.Tray, "start"):
+            t = tray.Tray()
+        t.hwnd, t.shown = 1, True
+        with mock.patch.object(tray.u32, "DefWindowProcW", return_value=0), mock.patch.object(tray.Tray, "_icon") as icon, \
+                mock.patch.object(tray.u32, "PostMessageW") as post:
+            for l in (0x201, 0x202, 0x203, 0x202, 0x200):
+                t._proc(1, tray.CALL, 0, l)
+            self.assertEqual((t.events.get_nowait(), t.events.empty()), ("open", True))
+            for i, item in enumerate(tray.MENU, 1):
+                with mock.patch.object(tray.u32, "TrackPopupMenu", return_value=i if item else 0), \
+                        mock.patch.object(tray.u32, "SetForegroundWindow"), \
+                        mock.patch.object(actions, "autostart", return_value=False), \
+                        mock.patch.object(actions, "flip_autostart", return_value=True):
+                    t._proc(1, tray.CALL, 0, 0x205)
+                want = item and item[0].replace("auto", "auto_on")
+                self.assertEqual(None if t.events.empty() else t.events.get_nowait(), want)
+            post.reset_mock()
+            t.tell(True, "已连接")
+            t.tell(True, "已连接")
+            self.assertEqual(post.call_count, 1)
+            t._proc(1, tray.TELL, 0, 0)
+            icon.assert_called_once_with()
+        with mock.patch.object(actions, "autostart", return_value=True):
+            t.board = True
+            h, buf, got = t.menu(), tray.C.create_unicode_buffer(99), []
+        tick = [i for i in range(10) if i not in (1, 4, 8) and tray.u32.GetMenuState(tray.W.HMENU(h), i, 0x400) & 8]
+        self.assertEqual(tick, [3, 7])
+        for i in range(tray.u32.GetMenuItemCount(tray.W.HMENU(h))):
+            tray.u32.GetMenuStringW(tray.W.HMENU(h), i, buf, 99, 0x400)
+            got.append(buf.value)
+        tray.u32.DestroyMenu(h)
+        self.assertEqual([x for x in got if x], ["已连接", "打开设置网页", "灯板显示三家总览", "自检", "重启控制台", "开机自动启动", "退出"])
+
+    def test_commands(self):
+        """设置网页的后台程序只启动一次，退出后再点才重新启动。"""
+        import types
+        app = types.SimpleNamespace(overlay=mock.Mock(), restart=mock.Mock(), approvals=mock.Mock(), page=None, opening=threading.Lock())
+        app.open_page = lambda: m.App.open_page(app)
+        p = mock.Mock(**{"stdout.readline.return_value": "http://127.0.0.1:1/?t=x\n", "poll.return_value": None})
+        with mock.patch.object(m.subprocess, "Popen", return_value=p) as run, mock.patch.object(actions, "start") as start:
+            m.App.open_page(app)
+            m.App.open_page(app)
+            self.assertEqual((run.call_count, start.call_count), (1, 2))
+            start.assert_called_with("http://127.0.0.1:1/?t=x")
+            p.poll.return_value = 0
+            m.App.open_page(app)
+            self.assertEqual(run.call_count, 2)
+            m.App.command(app, "check")
+            self.assertTrue(Path(start.call_args[0][0]).exists())
+            m.App.command(app, "restart")
+            m.App.command(app, "quit")
+        self.assertTrue(app.restart.called and app.approvals.quit.set.called)
+
+
+class TestStart(unittest.TestCase):
+    def test_calm(self):
+        """只在变成「实时」时改，别的不动。"""
+        for now, want in ((0x100, True), (0x20, None), (0x8000, None)):
+            with mock.patch.object(actions.k32, "GetPriorityClass", return_value=now), \
+                    mock.patch.object(actions.k32, "SetPriorityClass") as put:
+                self.assertEqual((actions.calm(), put.called), (want, bool(want)))
+
+    def test_autostart(self):
+        """计划任务：管理员权限、登录时、用电池也运行、不限时间、普通优先级。认得出换了文件夹和停用的任务。"""
+        import types
+        import xml.etree.ElementTree as ET
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        kept, done = {}, lambda code=0, out=b"": types.SimpleNamespace(returncode=code, stdout=out)
+
+        def task(*args):
+            if args[0] == "/create":
+                kept["xml"] = Path(args[2]).read_text("utf-16")
+            return done(0 if kept else 1, kept.get("xml", "").encode("oem"))
+        with mock.patch.object(actions, "_task", side_effect=task) as run, mock.patch.object(actions, "TASKS", Path(home.name)):
+            self.assertFalse(actions.autostart())
+            (Path(home.name) / actions.TASK).mkdir()    # 文件读不了时改问 schtasks
+            self.assertFalse(actions.run_autostart())
+            self.assertTrue(actions.set_autostart(True) and actions.autostart() and actions.run_autostart())
+            run.assert_called_with("/run")
+            x = {e.tag.split("}")[1]: e.text for e in ET.fromstring(kept["xml"].split("\n", 1)[1]).iter()}
+            self.assertEqual([x[k] for k in ("RunLevel", "LogonType", "DisallowStartIfOnBatteries", "StopIfGoingOnBatteries",
+                                             "ExecutionTimeLimit", "Priority")],
+                             ["HighestAvailable", "InteractiveToken", "false", "false", "PT0S", "5"])
+            self.assertTrue(x["Command"].endswith("pythonw.exe") and x["Arguments"] == f'"{ROOT / "main.py"}" --replace')
+            good = kept["xml"]
+            for bad in (good.replace(str(ROOT), "X:\\old"), good.replace("<Settings>", "<Settings><Enabled>false</Enabled>")):
+                kept["xml"] = bad
+                self.assertFalse(actions.autostart())
+
+    def test_admin(self):
+        """有管理员权限时交给资源管理器打开，网址和路径都要带引号。"""
+        with mock.patch.object(actions, "is_admin", return_value=True), mock.patch.object(actions.subprocess, "Popen") as run:
+            for value in ("http://127.0.0.1:1/?t=a-b_c", "D:\\有 空格\\自检.bat"):
+                actions.start(value)
+                run.assert_called_with(f'explorer.exe "{value}"')
+
+
+class TestWorkLight(unittest.TestCase):
+    def test_lights(self):
+        """干活中的会话灯：颜色连续变化、各格不同步，不会像做完了、等批准、出错。"""
+        at = [i / 40 for i in range(40 * 120)]
+        rows = [[m.state_light(WORK, t, seat=s)[1:] for t in at] for s in range(8)]
+        for row in rows:
+            self.assertTrue(all(b >= 65 and b >= max(r, g) * .74 for r, g, b in row))       # 一直带蓝，不会是绿、橙、红
+            self.assertLess(max(abs(p - q) for x, y in zip(row, row[1:]) for p, q in zip(x, y)), 16)       # 每帧变一点，不跳
+            self.assertTrue(max(r for r, _, _ in row) > 90 and max(g for _, g, _ in row) > 90)      # 真的有粉有青
+        for i in range(8):
+            for j in range(i):
+                gap = [max(abs(p - q) for p, q in zip(x, y)) for x, y in zip(rows[i], rows[j])]
+                self.assertGreater(sum(g > 20 for g in gap) / len(gap), .6, (i, j))         # 大部分时间颜色明显不同
+        self.assertLess(max(m.state_light(WORK, 1, False, 0)[1:]), max(m.state_light(WORK, 1, True, 0)[1:]))
+        self.assertEqual(m.state_light("done", 1, seat=3), m.state_light("done", 1))
+
+
 class TestSpeed(unittest.TestCase):
     def test_speed(self):
         import types
         import main as m
         app = types.SimpleNamespace(mode='codex', phase=0.0, phase_at=None, look={"speed": 1, "wallpaper": "haze"}, hold=None,
-                                    cfg={"wallpaper_brightness": .6}, store=None,
+                                    cfg={"wallpaper_brightness": .6}, store=None, slot=lambda *a: ("codex", None), peek=[],
                                     overlay=types.SimpleNamespace(toast=lambda *a: None), save=lambda: None)
         m.App._wall(app, 100, None)
         m.App._wall(app, 101, None)

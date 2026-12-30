@@ -5,9 +5,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import winreg
 from ctypes import wintypes as W
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 u32 = C.WinDLL("user32", use_last_error=True)
 k32 = C.WinDLL("kernel32", use_last_error=True)
@@ -39,6 +43,29 @@ class INPUT(C.Structure):
     _fields_ = [("type", W.DWORD), ("u", _U)]
 
 
+class THROTTLE(C.Structure):
+    _fields_ = [("version", W.ULONG), ("control", W.ULONG), ("state", W.ULONG)]
+
+
+def fine_timer():
+    """让 Windows 按 1 毫秒计时，画灯的间隔才均匀。看不见窗口的程序默认会被放宽到十几毫秒，所以还要说明不接受放宽。"""
+    C.WinDLL("winmm").timeBeginPeriod(1)
+    k32.GetCurrentProcess.restype = W.HANDLE
+    k32.SetProcessInformation.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD]
+    t = THROTTLE(1, 1 | 4, 0)               # 1 不降低运行速度，4 不放宽计时
+    k32.SetProcessInformation(k32.GetCurrentProcess(), 4, C.byref(t), C.sizeof(t))
+
+
+def calm():
+    """连上灯板后，本程序会被提到「实时」优先级，比鼠标键盘还优先，电脑忙时会拖累别的软件。发现了就改成「高于普通」。"""
+    me = k32.GetCurrentProcess()
+    if k32.GetPriorityClass(me) == 0x100:
+        k32.SetPriorityClass(me, 0x8000)
+        return True
+
+
+k32.GetCurrentProcess.restype = W.HANDLE
+k32.GetPriorityClass.argtypes, k32.SetPriorityClass.argtypes = [W.HANDLE], [W.HANDLE, W.DWORD]
 ENUM = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 u32.SendInput.argtypes = [W.UINT, C.POINTER(INPUT), C.c_int]
 u32.GetForegroundWindow.restype = W.HWND
@@ -159,10 +186,75 @@ def is_admin():
     return _level(os.getpid()) >= 0x3000
 
 
-def _start(value):
+# ---- 开机自动启动：登记一条 Windows 计划任务，登录后用管理员权限运行，不弹确认 ----
+MAIN = Path(__file__).resolve().parent / "main.py"
+TASK, TASKS = "LaunchpadConsole", Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "Tasks"
+TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>登录 Windows 后自动启动 Launchpad 控制台</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{python}</Command><Arguments>"{main}" --replace</Arguments>
+    <WorkingDirectory>{folder}</WorkingDirectory></Exec></Actions>
+</Task>"""
+
+
+def _task(*args):
+    return subprocess.run(["schtasks", *args, "/tn", TASK], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def autostart():
+    """开机自动启动打开了没有。程序换过文件夹、任务指着旧地方的不算。"""
+    try:                            # 直接读任务文件，快，安全软件也不会拦；没有权限读时才问 schtasks
+        text = (TASKS / TASK).read_text("utf-16")
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        text = _task("/query", "/xml").stdout.decode("oem", "replace")
+    return escape(str(MAIN)).lower() in text.lower() and "<Enabled>false" not in text
+
+
+def set_autostart(on):
+    """需要管理员权限。"""
+    if not on:
+        return _task("/delete", "/f").returncode == 0
+    python = Path(sys.executable).with_name("pythonw.exe")
+    user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+    text = TASK_XML.format(**{k: escape(str(v)) for k, v in dict(
+        user=user, python=python if python.exists() else sys.executable, main=MAIN, folder=MAIN.parent).items()})
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "task.xml"
+        f.write_text(text, "utf-16")
+        return _task("/create", "/xml", str(f), "/f").returncode == 0
+
+
+def flip_autostart():
+    """打开或关掉。返回现在的样子，没改成返回 None。没有管理员权限时 Windows 会弹一次确认，要等用户点完。"""
+    want = not autostart()
+    if is_admin():
+        return want if set_autostart(want) else None
+    run = C.windll.shell32.ShellExecuteW
+    if run(None, "runas", sys.executable, f'"{MAIN}" --autostart {"on" if want else "off"}', None, 0) > 32:
+        for _ in range(30):
+            if autostart() == want:
+                return want
+            time.sleep(.1)
+
+
+def run_autostart():
+    """马上运行那条任务，用管理员权限启动控制台，不弹确认。"""
+    return autostart() and _task("/run").returncode == 0
+
+
+def start(value):
     """打开网址或程序。本程序有管理员权限时交给资源管理器去开，免得打开的软件也变成管理员。"""
     if is_admin():
-        subprocess.Popen(["explorer.exe", shutil.which(value) or value])
+        path = (shutil.which(value) or value).replace('"', "")
+        subprocess.Popen(f'explorer.exe "{path}"')          # 一定要引号，否则网址里有 = 时打不开
     else:
         os.startfile(value)
 
@@ -263,7 +355,7 @@ def open_thread(sid):
     if not re.fullmatch(r"[0-9A-Za-z_-]{8,80}", sid):
         return False
     try:
-        _start(f"codex://threads/{sid}")
+        start(f"codex://threads/{sid}")
         return True
     except OSError:
         return False
@@ -272,7 +364,7 @@ def open_thread(sid):
 def open_target(value):
     """打开网址、文件、文件夹或程序。"""
     try:
-        _start(value)
+        start(value)
         return True
     except OSError:
         return False

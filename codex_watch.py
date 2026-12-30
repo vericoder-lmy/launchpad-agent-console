@@ -47,12 +47,17 @@ class Session:
         self.id = sid
         self.title = self.cwd = self.path = ""
         self.updated = 0
+        self.used = 0               # 最近一次发消息的时间，按它排位置
+        self.fresh = False          # 刚发了新消息，位置还没更新
         self.model = self.effort = ""
         self.state = IDLE
+        self.at = 0.0               # 状态上次变化的时间
         self.waiting = False        # 有批准请求还没处理
+        self.noted = False          # 做完或出错的画面已经看过，不再占用壁纸；会话灯照样亮
         self.moved = 0.0            # 记录文件最后变化时间
         self._pos = None
         self._rest = b""
+        self.loading = False        # 正在翻以前的记录，中间经过的状态不显示
 
     def poll(self):
         """读新增内容，更新状态。"""
@@ -60,7 +65,7 @@ class Session:
             st = os.stat(self.path)
         except OSError:
             return
-        first = self._pos is None
+        first = self.loading = self._pos is None
         if first:
             self._pos = max(0, st.st_size - TAIL)
         elif st.st_size < self._pos:            # 文件被重写
@@ -76,10 +81,12 @@ class Session:
                 self._line(ln)
         self.moved = st.st_mtime
         if first:                               # 启动前的旧结果不算"未读"
+            self.fresh = False
             if self.state in (DONE, ERROR):
                 self.state = IDLE
             elif self.state == WORK and time.time() - st.st_mtime > STALE:
                 self.state = IDLE
+            self.loading = False
 
     def _line(self, ln):
         if b'"event_msg"' not in ln[:200]:
@@ -96,13 +103,16 @@ class Session:
         if kind == "task_complete" and self.state == ERROR:
             return                              # 出错后也会收尾，保留红灯
         if kind in MARKS:
-            self.state = MARKS[kind]
-            self.waiting = False
+            self.state, self.at = MARKS[kind], time.monotonic()
+            self.waiting = self.noted = False
+            self.fresh = self.fresh or kind == "task_started"
 
     @property
     def light(self):
         if self.waiting:
             return WAIT
+        if self.loading:
+            return IDLE
         if self.state == WORK and time.time() - self.moved > STALE:
             return UNKNOWN
         return self.state
@@ -113,16 +123,11 @@ class Session:
 
 
 class Watcher:
-    def __init__(self, store, home=HOME):
-        self.home, self.store = Path(home), Path(store)
+    def __init__(self, home=HOME):
+        self.home = Path(home)
         self.slots = [None] * SLOTS
         self.error = ""
         self._levels = None
-        try:
-            saved = json.loads(self.store.read_text("utf-8"))
-        except (OSError, ValueError):
-            saved = []
-        self._saved = (list(saved) + [None] * SLOTS)[:SLOTS] if isinstance(saved, list) else [None] * SLOTS
 
     def _threads(self):
         db = (self.home / "state_5.sqlite").as_posix()
@@ -137,7 +142,8 @@ class Watcher:
             con.close()
 
     def refresh(self):
-        """更新会话列表。位置固定，只有出现新会话时才替换最旧的空闲位。"""
+        """更新会话列表，最近用的排最前。只有发了新消息或来了新会话才换位置，Codex 自己干活时不动。
+        有请求等批准时也不动，免得按错。"""
         try:
             rows = self._threads()
             self.error = ""
@@ -145,14 +151,9 @@ class Watcher:
             self.error = f"读不到 Codex 会话：{e}"
             return
         info = {r[0]: r for r in rows}
-        before = [s and s.id for s in self.slots]
         for i, s in enumerate(self.slots):
             if s and s.id not in info and not s.waiting and s.state != WORK:
                 self.slots[i] = None            # 已归档、删除或很久没用
-        for i, sid in enumerate(self._saved):   # 恢复上次的位置
-            if sid in info and self.slots[i] is None:
-                self.slots[i] = Session(sid)
-        self._saved = [None] * SLOTS
         have = {s.id for s in self.slots if s}
         for row in rows[:SLOTS]:
             if row[0] in have:
@@ -161,6 +162,7 @@ class Watcher:
             if i is None:
                 continue
             self.slots[i] = Session(row[0])
+            self.slots[i].used = row[4]
             have.add(row[0])
         for s in self.slots:
             if s and s.id in info:
@@ -168,9 +170,12 @@ class Watcher:
                 s.model, s.effort = s.model or model or "", s.effort or effort or ""
                 s.title = " ".join((title or "未命名").split())
                 s.cwd, s.path = (cwd or "").replace("\\\\?\\", ""), path or ""
-        ids = [s and s.id for s in self.slots]
-        if ids != before:
-            self.store.write_text(json.dumps(ids), "utf-8")
+        here = [s for s in self.slots if s]
+        for s in sorted((s for s in here if s.fresh), key=lambda s: s.at):
+            s.used, s.fresh = max(s.updated, max(x.used for x in here) + 1), False
+        if not any(s.waiting for s in here):
+            here.sort(key=lambda s: -s.used)
+            self.slots = here + [None] * (SLOTS - len(here))
 
     def _free(self, newer_than):
         if None in self.slots:

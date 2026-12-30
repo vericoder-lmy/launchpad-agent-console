@@ -30,8 +30,16 @@ EDGE = next(p for p in (Path(os.environ[k]) / r"Microsoft\Edge\Application\msedg
 class FakePad:
     """按真实规则配出一帧灯光，不碰真的设备。"""
     online, stuck, hit, mode = True, False, (0, 0), "codex"
-    look = {"brightness": 100, "wallpaper": "breathe", "speed": 1.0, "split": False, "apps": {}}
+    look = {"brightness": 100, "wallpaper": "breathe", "speed": 1.0, "split": False, "board": False, "apps": {},
+            "states": {a: {} for a in wp.AGENTS}}
     freeze = None
+
+    def doing(self, now):
+        return [WORK]
+
+    @property
+    def board(self):
+        return self.look["board"]
 
     @property
     def pad(self):
@@ -44,7 +52,7 @@ class FakePad:
         t = time.monotonic()
         f = {99: console.state_light(WORK, t), **wp.render(self.look["wallpaper"], t, .6)}
         for n, k in keymap.defaults().items():
-            if k["color"] and not k["action"].startswith(("wall", "app", "session", "sys_voice", "force_send")):
+            if k["color"] and not k["action"].startswith(("wall", "app", "session", "overview", "sys_voice", "force_send")):
                 f[n] = wp.led(keymap.rgb255(k["color"]), .85)
         for n, s in zip(range(81, 89), (WORK, DONE, WAIT, IDLE, ERROR, IDLE)):
             f[n] = console.state_light(s, t, s == WORK)
@@ -122,6 +130,18 @@ async def main():
                       "减少动画:", await js("matchMedia('(prefers-reduced-motion: reduce)').matches"))
                 await shot("web_keys.png")
 
+                mode = "document.querySelector('#mode .on').textContent+(document.querySelector('#behind').hidden?'':'，有说明')"
+                print("灯板显示:", await js(mode))
+                await js("document.querySelector('#mode [value=\"1\"]').click()")
+                await asyncio.sleep(.4)
+                print("网页上换成总览:", looks()["board"], await js(mode), "|", await js(text % "#status"))
+                pad.look = {**pad.look, "board": True}
+                await asyncio.sleep(1.8)
+                await shot("web_board.png")
+                pad.look = {**pad.look, "board": False}
+                await asyncio.sleep(.4)
+                print("灯板上按键换回后网页跟随:", await js(mode))
+
                 # 灯光同步：固定几种颜色，看网页上按键中心是不是这个颜色
                 want = {11: (127, 0, 0), 88: (0, 127, 0), 45: (60, 0, 127), 54: (0, 0, 0), 18: (127, 127, 0)}
                 pad.freeze = {num: (3, *want.get(num, (0, 0, 0))) for num in console.LAMPS}
@@ -184,7 +204,7 @@ async def main():
                 own = "document.querySelector('.who [data-app=\"%s\"]').click()"
                 tiles = "[...document.querySelectorAll('.who button')].map(b=>b.innerText.replace(/\\s+/g,' ')+(b.className?'*':'')).join(' | ')"
                 await js(same % "每个软件不同")
-                await asyncio.sleep(.4)
+                await js("(async()=>{for(let i=0;i<400&&!document.querySelector('.who');i++)await wait(10)})()")
                 pad.look = {**pad.look, "split": True}
                 await js(own % "claude")
                 await js("[...document.querySelectorAll('.seg button')].find(b=>b.textContent==='红橙').click()")
@@ -196,6 +216,48 @@ async def main():
                 await asyncio.sleep(1.8)
                 print("各软件的壁纸:", await js(tiles), "| 选中:", await js("document.querySelector('.w.on')?.dataset.id"))
                 await shot("web_apps.png")
+                # 每个状态不同的壁纸
+                chip = "document.querySelector('.when [data-when=\"%s\"]').click()"
+                chips = "[...document.querySelectorAll('.when button')].map(b=>b.innerText.replace(/\\s+/g,' ')+(b.className?'('+b.className+')':'')).join(' | ')"
+                print("状态:", await js(chips))
+                await js(chip % "work")
+                print("默认打开的分类:", await js("document.querySelector('#walls .seg .on').textContent"), "| 没选时:", await js("document.querySelectorAll('.w.on').length"))
+                await js("[...document.querySelectorAll('#walls .seg button')].find(b=>b.textContent==='状态').click()")
+                await js("document.querySelector('[data-id=\"snake\"] canvas').click()")
+                await asyncio.sleep(.4)
+                print("选了贪吃蛇:", looks()["states"], "平时的没变:", looks()["apps"], "|", await js(text % "#status"))
+                await js("document.querySelector('#suit').click()")
+                await asyncio.sleep(.4)
+                print("整套配套:", looks()["apps"], looks()["states"], "| 按钮亮:", await js("document.querySelector('#suit').className"))
+                pad.look = {**pad.look, "apps": {**pad.look["apps"], **looks()["apps"]}, "states": looks()["states"]}
+                await asyncio.sleep(1.6)
+                print("状态:", await js(chips))
+                await shot("web_states.png")
+                await js("document.querySelector('#same').click()")
+                await asyncio.sleep(.4)
+                print("干活中改回同平时:", looks()["states"]["claude"], "| 按钮还在:", await js("!document.querySelector('#same').hidden"))
+                pad.look = {**pad.look, "states": {**looks()["states"], "claude": {"done": "boom"}}}
+                await asyncio.sleep(1.6)
+                print("设备上换了以后:", await js(chips))
+                await js("document.querySelector('.who [data-app=\"codex\"]').click()")
+                pad.mode, pad.doing = "codex", lambda now: ["wait"]
+                await asyncio.sleep(.3)
+                print("Codex:", await js(chips), "| 文字放不下的:",
+                      await js("[...document.querySelectorAll('.when button')].filter(b=>[...b.children].some(c=>c.offsetWidth>b.clientWidth-4)).length"))
+                await shot("web_states5.png")
+                pad.mode, pad.doing = "claude", lambda now: [WORK]
+                await js(chip % "wait")
+                print("等你批准默认选中:", await js("[...S.walls].find(w=>w.card&&w.card.classList.contains('on'))?.name||'(不在这一类里)'"), "| 分类:",
+                      await js("document.querySelector('#walls .seg .on').textContent"))
+                await js("[...document.querySelectorAll('#walls .seg button')].find(b=>b.textContent==='状态').click()")
+                print("状态分类里:", await js("[...document.querySelectorAll('.w')].map(w=>w.innerText.trim()+(w.classList.contains('on')?'*':'')).join(' ')"))
+                await js(chip % "error")
+                await js("document.querySelector('.who [data-app=\"claude\"]').click()")
+                print("Claude 没有出错，回到:", await js("document.querySelector('.when .on').dataset.when"))
+                await js("document.querySelector('#same').click()")
+                await asyncio.sleep(.4)
+                print("全部同平时:", looks()["states"]["claude"])
+                pad.look = {**pad.look, "states": looks()["states"]}
                 await js(same % "统一壁纸")
                 await asyncio.sleep(.4)
                 print("改回统一:", looks()["split"], "单独的还记得:", looks()["apps"], "| 软件按钮:", await js("document.querySelectorAll('.who').length"))
@@ -207,6 +269,8 @@ async def main():
                 await asyncio.sleep(.8)
                 print("预览在动:", a != await js(cv))
                 await shot("web_walls.png")
+                print("预览每秒画几次:", await js("new Promise(r=>{let n=0;const f=thumbs;thumbs=()=>{n++;f()};setTimeout(()=>{thumbs=f;r(n/2)},2000)})"),
+                      "| 画一次几毫秒:", await js("{const t=performance.now();for(let i=0;i<50;i++)thumbs();((performance.now()-t)/50).toFixed(2)}"))
                 fps = "new Promise(r=>{let n=0,t=performance.now();(function f(){n++;performance.now()-t<1000?requestAnimationFrame(f):r(n)})()})"
                 print("每秒帧数:", await js(fps))
                 for w in (420, 1024, 1920):

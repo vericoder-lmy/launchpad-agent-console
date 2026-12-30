@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Launchpad Mini MK3 设备层：只用 Windows 自带的 winmm。断线后可重连。"""
 import ctypes as C
+import collections
 import logging
 import queue
 import threading
@@ -229,6 +230,7 @@ class Link:
         self.pad = pad or Pad()
         self.events = self.pad.events
         self.frame, self.light = {}, None       # 最新要显示的灯、要设的亮度
+        self.pace = collections.deque(maxlen=400)       # 最近每一帧：(灯板收完的时刻, 发送用了几秒)，检查卡不卡用
         self.since, self.doing = None, ""       # 正在等 Windows 答复：从什么时候开始，在做什么
         self.wake, self.quit = threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -269,7 +271,7 @@ class Link:
         return fn(*a)
 
     def _run(self):
-        check, light = 0, None
+        check, light, last = 0, None, None
         while not self.quit.is_set():
             now = time.monotonic()
             try:
@@ -285,7 +287,11 @@ class Link:
                     if self.light is not None and light != self.light:
                         light = self.light
                         self._do("设置亮度", self.pad.brightness, light)
-                    self._do("发送灯光", self.pad.show, self.frame)
+                    frame, begin = self.frame, time.perf_counter()
+                    self._do("发送灯光", self.pad.show, frame)
+                    if frame is not last:
+                        done, last = time.perf_counter(), frame
+                        self.pace.append((round(done, 5), round(done - begin, 5)))
             except Exception:
                 logging.exception("和灯板通信出错")
             self.since = None

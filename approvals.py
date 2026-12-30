@@ -54,6 +54,7 @@ class Approvals:
         self.queue = []
         self.quit = threading.Event()
         self.lights = lambda: {}        # 主程序换成 App.snapshot
+        self.pace = list                # 主程序换成灯板最近每一帧的时间
         self.auto = lambda data: False  # 主程序换成 App.auto：Codex 会自己审的请求不用管
         self.viewers = 0                # 正在看实时灯光的网页数
         self.server = Server(("127.0.0.1", port), self._handler())
@@ -103,9 +104,11 @@ class Approvals:
                 return hmac.compare_digest(self.headers.get("X-Token", "").encode(), outer.token.encode())
 
             def do_GET(self):
-                """/lights：一行一份灯光，有变化就发，没变化每秒发一次。"""
+                """/lights：一行一份灯光，有变化就发，没变化每秒发一次。/pace：最近每一帧的时间。"""
                 if not self._allowed():
                     return self._reply(403, {})
+                if self.path == "/pace":
+                    return self._reply(200, outer.pace())
                 if self.path != "/lights":
                     return self._reply(404, {})
                 with outer.lock:
@@ -120,7 +123,7 @@ class Approvals:
                         if data != last or now - sent > 1:
                             self.wfile.write(json.dumps(data).encode() + b"\n")
                             last, sent = data, now
-                        time.sleep(.03)
+                        time.sleep(.02)
                 except OSError:
                     pass                    # 网页关了
                 finally:

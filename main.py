@@ -30,6 +30,7 @@ from approvals import Approvals
 from codex_watch import DONE, ERROR, IDLE, SLOTS, UNKNOWN, WAIT, WORK, Watcher, auto_review
 from overlay import Overlay
 from pad import OFF, REST, Link, Pad, rgb
+from tray import Tray, words
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
@@ -58,6 +59,12 @@ BLOCKED = "当前软件是以管理员身份运行的，Windows 不让按键传�
 SPINNING = ("Windows 语音输入一直在转圈，没有打开麦克风。\n请双击「修复系统语音.bat」，并检查网络和代理。")
 SPIN = 8                # 发出 Win+H 后这么久还没打开麦克风，就算卡住
 BREATH = 2.0            # 按下切换键后呼吸多少秒
+FRAME = 1 / 40          # 每隔这么久画一帧
+AUTO = {"auto_on": "开机自动启动：已打开。\n下次登录 Windows 后自动运行，不弹确认。", "auto_off": "开机自动启动：已关掉。",
+        "auto_fail": "没有改成。如果弹出了 Windows 的确认，要点「是」；\n火绒这类安全软件也会拦住，先允许 schtasks.exe 再试。"}
+FOLLOW = ("app", "overview", "sys_voice", "force_send")      # 平时跟随壁纸、按下才呼吸的键
+LEAVE = 1.0             # 总览里按住「三家总览」键多少秒回到壁纸
+PEEK = 2.5              # 在网页里给某个状态选了壁纸，先在灯板上显示多少秒
 
 
 def app_light(app, color, base, t):
@@ -81,10 +88,22 @@ class Remote:
 STUCK = 20              # 批准后这么久没动静就提醒
 
 
-def state_light(state, now, bright=True):
-    """会话灯。bright=False 用于不是当前会话的格子，亮度更低。"""
+def work_light(seat, now, bright=True):
+    """干活中的会话灯：青、蓝、紫、粉之间渐变。每格的快慢和起点都不同，几格一起亮也不会同步。
+    不用绿、橙、红，免得看成做完了、等批准、出错。"""
+    a, b = seat * 2.399, seat * .618 % 1        # 每格错开的角度和快慢
+    wave = .6 * math.sin(now * (.9 + .5 * b) + a) + .4 * math.sin(now * (1.7 - .6 * b) + a * 2.7)
+    breath = .85 + .15 * math.sin(now * (1.3 + .7 * b) + a * 1.9)
+    r, g, b = colorsys.hsv_to_rgb(.685 + .185 * wave, 1, 1)
+    return rgb(*(round(127 * c * breath * (1 if bright else .55)) for c in (r, g, b)))
+
+
+def state_light(state, now, bright=True, seat=None):
+    """会话灯。bright=False 用于不是当前会话的格子，亮度更低。seat 是第几格，干活中时各走各的颜色；标志灯没有，用蓝色呼吸。"""
     if state is None:
         return OFF
+    if state == WORK and seat is not None:
+        return work_light(seat, now, bright)
     k = 1.0 if bright else (.2 if state == IDLE else .4)
     if state == WAIT:
         k = 1.0 if now % .8 < .5 else .06
@@ -109,12 +128,30 @@ def load_config():
     return cfg
 
 
+class Clock:
+    """和 time.monotonic 同一个起点，但精确得多。它在 Windows 上 15.6 毫秒才走一格，拿来画动画会一短一长。"""
+
+    def __init__(self):
+        self.gap = 0.0
+
+    def __call__(self):
+        now, rough = time.perf_counter() + self.gap, time.monotonic()
+        if not -.02 < now - rough < .04:        # 第一次用，或者两个时钟慢慢走偏了
+            self.gap += rough - now
+            now = rough
+        return now
+
+
+clock = Clock()
+
+
 class App:
     def __init__(self, cfg, pad, watcher, approvals, root, store=None, keyfile=None, desk=None):
         self.cfg, self.pad, self.watcher, self.approvals, self.root = cfg, pad, watcher, approvals, root
         self.overlay = Overlay(root, self.decide)
         self.desk = desk or apps.Desk(start=False)
         self.mode = "codex"         # 当前控制哪个软件，跟随前台窗口
+        self.front = None           # 眼前的窗口是哪个 AI 软件，不是就为空
         self.focus = None           # 用户点选要处理的会话
         self.hold = None            # (请求, 开始时间)
         self.effort = effort.Setter()
@@ -127,23 +164,31 @@ class App:
         self.voice_to, self.voice_at = None, 0.0        # 说给谁：某个 AI 软件或 "windows"；开始时间
         self.last = None            # 最近跳转的会话
         self.stuck = None           # (会话, 截止时间, 批准时的记录时间)
+        self.leave = None           # 总览里从什么时候起按着「三家总览」键
         self.breath = {}            # 切换键：编号 -> 按下的时间
         self.blink = {}             # 按键反馈：编号 -> (灯光, 截止时间)
         self.next = {"open": 0.0, "list": 0.0, "poll": 0.0, "draw": 0.0, "keys": 0.0, "app": 0.0}
         self.was_online = False
         self.service, self.lost = actions.midi_pid(), 0     # 连上灯板时 MIDI 服务的编号；服务换过后连不上的次数
         self.restart = lambda: None
+        self.page, self.opening = None, threading.Lock()       # 设置网页的后台程序和网址
         self.jam = 0                # 灯板连续卡住的次数，每 2 秒数一次
         self.hit = (0, 0)           # (第几次按, 编号)，网页用来显示按下的键
         self.store, self.storestamp = store, None       # 壁纸和亮度
         self.look = wp.load_look(store or Path("-"), cfg["brightness"])
+        self.desk.both = self.board
 
         self.pad.brightness(self.look["brightness"])
         self.phase, self.phase_at = 0.0, None            # 壁纸自己的时钟，变速时画面不跳
+        self.peek = []              # 先看一眼的壁纸：[(编号, 看到什么时候)]
 
     # ---- 主循环 ----
     def tick(self):
-        now = time.monotonic()
+        self.work()
+        self.draw()
+
+    def work(self):
+        now = clock()
         if now >= self.next["open"]:
             self.next["open"] = now + 2
             self._device()
@@ -165,26 +210,48 @@ class App:
                 self.spin = None
         if now >= self.next["app"]:
             self.next["app"] = now + 0.2
-            self.set_mode(APPS.get(actions.front_exe()))
+            self.front = APPS.get(actions.front_exe())
+            self.set_mode(self.front)
+            self._noted(now)
         self._requests(now)
         while not self.pad.events.empty():
             num, down, _ = self.pad.events.get()
-            self.next["draw"] = 0
             if down:
                 self.hit = (self.hit[0] + 1, num)
             try:
                 self.key(num, down, now)
             except Exception:
                 logging.exception("按键 %s 出错", num)
+            self.next["draw"] = 0
         self._holding(now)
         self._stuck()
         self._effort()
         self._desk()
+
+    def draw(self):
+        """到时间就画一帧，返回可以歇多久。"""
+        now = clock()
         if now >= self.next["draw"]:
-            self.next["draw"] = now + 0.045         # 约每秒 20 帧
+            due = self.next["draw"] + FRAME         # 按固定的节拍画。晚太多就从现在重新数，不补画
+            self.next["draw"] = due if due > now else now + FRAME
             self.pad.show(self.frame(now))
+        return max(.001, min(.01, self.next["draw"] - clock()))
+
+    def paint(self, quit):
+        """在单独的线程里画灯。电脑忙时，主循环读文件、画提示窗可能要等上一秒，灯不能跟着停。"""
+        bad = 0
+        while not quit.is_set():
+            try:
+                wait, bad = self.draw(), 0
+            except Exception:           # 可能正好碰上主循环改到一半，下一帧就好；连着出错才是真有问题
+                wait, bad = .01, bad + 1
+                if bad % 400 == 3:
+                    logging.exception("画灯出错")
+            time.sleep(wait)
 
     def _device(self):
+        if actions.calm():
+            logging.info("优先级从「实时」改成「高于普通」")
         if self.pad.stuck:
             self.jam += 1
             if self.jam == 2 or self.jam % 150 == 0:    # 刚从睡眠醒来会误判一次，所以数到 2；之后每 5 分钟再试一次
@@ -220,8 +287,11 @@ class App:
             stamp = None
         if stamp != self.storestamp:
             self.storestamp = stamp
-            self.look = wp.load_look(self.store, self.cfg["brightness"])
+            old, self.look = self.look, wp.load_look(self.store, self.cfg["brightness"])
+            self.desk.both = self.board
             self.pad.brightness(self.look["brightness"])
+            now = time.monotonic()
+            self.peek = [(w, now + PEEK * i) for i, w in enumerate(wp.changed(old, self.look), 1)] or self.peek
         if not self.keyfile or self.hold or self.voice not in (None, "on"):
             return
         try:
@@ -243,9 +313,41 @@ class App:
         """设备上此刻真正的灯光，给设置网页用（在别的线程里调用，只读）。"""
         shown = dict(self.pad.shown)
         return {"on": self.pad.online, "stuck": self.pad.stuck, "b": self.look["brightness"], "wall": self.look["wallpaper"],
-                "split": self.look["split"], "apps": dict(self.look["apps"]),
+                "split": self.look["split"], "board": self.board, "apps": dict(self.look["apps"]), "states": self.look["states"],
+                "doing": next(iter(self.doing(time.monotonic())), None),
                 "speed": self.look["speed"], "app": self.mode, "hit": self.hit, "admin": actions.is_admin(),
                 "hex": "".join("%02x%02x%02x" % shown.get(n, OFF)[1:] for n in LAMPS)}
+
+    # ---- 托盘图标 ----
+    def command(self, what):
+        """点了托盘图标，或选了菜单里的一项。"""
+        if what == "open":
+            self.overlay.toast("正在打开设置网页…", 1500)
+            threading.Thread(target=self.open_page, daemon=True).start()
+        elif what == "board":
+            self.flip_board()
+        elif what == "check":
+            actions.start(str(ROOT / "自检.bat"))
+        elif what == "restart":
+            self.overlay.toast("正在重启控制台…")
+            self.restart()
+        elif what == "quit":
+            self.approvals.quit.set()
+        elif what in AUTO:
+            self.overlay.toast(AUTO[what], 4000)
+
+    def open_page(self):
+        """在浏览器里打开设置网页。后台程序还开着就用原来的网址，不重复启动。"""
+        with self.opening:
+            if not self.page or self.page[0].poll() is not None:
+                p = subprocess.Popen([sys.executable, str(ROOT / "settings.py"), "--no-browser"], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                self.page = p, p.stdout.readline().strip()
+            if self.page[1]:
+                actions.start(self.page[1])
+            else:
+                logging.error("设置网页没有启动")
+                self.page = None
 
     # ---- 切换软件 ----
     def set_mode(self, app):
@@ -256,6 +358,70 @@ class App:
 
     def view(self):
         return self.desk.view.get(self.mode)
+
+    def doing(self, now, app=None):
+        """一个软件（不写就是当前的）的几个会话正处在哪些状态，最急的排前面。做完和出错至少算 8 秒，之后你看过一次就不再算。"""
+        app = app or self.mode
+        front = self.front == app
+        if app == "codex":
+            got = [s.light for s in self.watcher.slots
+                   if s and not (s.light in (DONE, ERROR) and (s.noted or front and now - s.at >= apps.SEEN))]
+        else:
+            got = self.desk.states(app, front)
+        return [x for x in (WAIT, ERROR, WORK, DONE) if x in got]
+
+    # ---- 三家总览 ----
+    @property
+    def board(self):
+        """灯板正显示三家总览。和壁纸存在一起，在设置网页、托盘、灯板上都能开关，重启后还记得。"""
+        return self.look["board"]
+
+    def flip_board(self):
+        self.look["board"] = self.desk.both = not self.board
+        self.overlay.toast("三家总览。按住「三家总览」键 1 秒，回到壁纸" if self.board else "回到壁纸", 1200)
+        self.save()
+
+    def overview(self, now):
+        """每家两排：上排是厂家的颜色，下排是会话的状态。两家之间空一排，不亮。"""
+        f, act, req = dict.fromkeys((r * 10 + c for r in range(1, 9) for c in range(1, 9)), OFF), self.active(), self.current()
+        for k, app in enumerate(wp.AGENTS):
+            if app == "codex":
+                seats = [(s.light, s is act) if s else (None, False) for s in self.watcher.slots]
+            else:
+                view = self.desk.view[app]
+                seats = [(x, i == view.current) for i, x in enumerate(view.lights)]
+            state = next(iter(self.doing(now, app)), IDLE)
+            danger = app == "codex" and bool(req) and req.danger
+            alone = state not in [x for x, _ in seats]
+            for i in range(8):
+                f[81 - 30 * k + i] = wp.led(wp.brand_bar(app, i, state, self.phase, now, danger, alone), self.cfg["wallpaper_brightness"])
+            for i, (light, here) in enumerate(seats):
+                f[71 - 30 * k + i] = state_light(light, now, here, i)
+        return f
+
+    def pick(self, num):
+        """总览里按了一格：上排把这家调到前台，下排跳到这个会话，空着的地方没有作用。"""
+        k, row = divmod(8 - num // 10, 3)
+        app, i = wp.AGENTS[k], num % 10 - 1
+        if row == 0:
+            self.desk.do(app, "front", None, num)
+        if row != 1:
+            return
+        if app != "codex":
+            if i < len(self.desk.view[app].lights):
+                self.desk.do(app, "jump", i, num)
+        elif self.watcher.slots[i]:
+            s = self.watcher.slots[i]
+            if s.waiting:
+                self.focus = s.id
+            self.flash_key(num, self.jump(s.id))
+
+    def _noted(self, now):
+        """在 Codex 里看过做完、出错的画面就记下来，切到别的软件时不再冒出来。"""
+        if self.front == "codex":
+            for s in self.watcher.slots:
+                if s and s.state in (DONE, ERROR) and now - s.at >= apps.SEEN:
+                    s.noted = True
 
     def _desk(self):
         """后台操作的结果。"""
@@ -351,6 +517,10 @@ class App:
         return (now - self.hold[1]) / (1.5 if self.hold[0].danger else 0.5)
 
     def _holding(self, now):
+        if self.leave and (not self.board or now - self.leave >= LEAVE):
+            if self.board:
+                self.flip_board()
+            self.leave = None
         if not self.hold:
             return
         req = self.hold[0]
@@ -403,17 +573,31 @@ class App:
             self.overlay.toast(f"{name}：没有找到 Codex 窗口，按键没有发出")
         return ok
 
+    def slot(self, now, req):
+        """灯板上现在是哪一格设置：(软件, 状态)。这个状态没单独选过壁纸时看下一个状态，都没有就是平时的（空）。"""
+        if req and wp.own_wall(self.look, "codex", WAIT):
+            return "codex", WAIT
+        return self.mode, next((s for s in self.doing(now) if wp.own_wall(self.look, self.mode, s)), None)
+
     def switch_wall(self, step):
-        ids, cur, split = self.look["enabled"], wp.wall_of(self.look, self.mode), self.look["split"]
+        """换的是灯板上正显示的那一格：平时换平时的，正显示「干活中」的就换「干活中」的。"""
+        app, state = self.slot(time.monotonic(), self.current())
+        ids, cur, split = self.look["enabled"], wp.wall_of(self.look, app, state), self.look["split"]
+        if state:                           # 状态壁纸平时不轮到，这时也可以选
+            ids = [w[0] for w in wp.WALLS if w[0] in ids or w[0] not in wp.ROUND]
+        self.peek = []
         if cur in ids:
             cur = ids[(ids.index(cur) + step) % len(ids)]
         else:                               # 当前壁纸不在切换列表里
             cur = ids[0 if step > 0 else -1]
-        if split:
-            self.look["apps"][self.mode] = cur
+        if state:
+            self.look["states"][app][state] = cur
+        elif split:
+            self.look["apps"][app] = cur
         else:
             self.look["wallpaper"] = cur
-        self.overlay.toast(f"{apps.NAMES[self.mode] + ' ' if split else ''}壁纸：{wp.BY_ID[cur][1]}", 1200)
+        whose = (apps.NAMES[app] + " " + (f"「{wp.WHEN[state]}」的" if state else "")) if split else ""
+        self.overlay.toast(f"{whose}壁纸：{wp.BY_ID[cur][1]}", 1200)
         self.save()
 
     def switch_bright(self):
@@ -454,13 +638,17 @@ class App:
 
     def _enter(self, num, now, req):
         """不管在哪个软件都按回车。唯一不发的情况：眼前的 AI 软件正等批准，这时回车会变成批准。"""
-        app = APPS.get(actions.front_exe())
-        if app == "codex" and req or app in ("claude", "antigravity") and self.desk.view.get(app).pending:
+        if APPS.get(actions.front_exe()) == "codex" and req or self._asking():
             return self.failed(num, "有请求等待批准，请先处理")
         if actions.press("enter"):
             self.breath[num] = now
         else:
             self.failed(num, "回车没有发出，请再按一次")
+
+    def _asking(self):
+        """眼前的 Claude 或 Antigravity 正等批准。"""
+        view = self.desk.view.get(APPS.get(actions.front_exe()))
+        return bool(view and view.pending)
 
     def failed(self, num, text):
         self.flash_key(num, False)
@@ -492,10 +680,25 @@ class App:
         name = k["label"] or keymap.ACTIONS[action][0]
         req = self.current()
         kind, _, arg = action.partition(":")
+        if self.board and num < 89 and num % 10 < 9:        # 总览里每一格都是会话或厂家，不管原来是什么键
+            if kind != "overview":
+                if down:
+                    self.pick(num)
+            elif down:                                      # 这个键按住才回到壁纸，所以松开时才知道是短按
+                self.leave = now
+            elif self.leave:
+                self.leave = None
+                self.pick(num)
+            return
         if kind == "app":
             if down:
                 self.breath[num] = now
                 self.desk.do(arg, "front", None, num)
+            return
+        if kind == "overview":
+            if down:
+                self.breath[num] = now
+                self.flip_board()
             return
         if kind == "sys_voice":             # 不管当前是哪个软件，都发给正在打字的地方
             if down:
@@ -563,9 +766,9 @@ class App:
             self.flash_key(num, ok)
             if not ok:
                 self.overlay.toast(f"{name}：没有找到 Codex 窗口")
-        elif req and (kind in ("send", "stop")
-                      or kind.startswith("shortcut") and value.split("+")[-1] in ("enter", "esc")):
-            # Codex 里回车=批准、Esc=拒绝，所以有审批时不发
+        elif req and kind in ("send", "stop") or kind.startswith("shortcut") \
+                and value.split("+")[-1] in ("enter", "esc") and (req or kind == "shortcut_any" and self._asking()):
+            # 等批准时回车=批准、Esc=拒绝，所以有审批时不发
             self.overlay.toast("有请求等待批准，请先处理")
         elif kind == "send":
             if actions.is_front():
@@ -615,27 +818,36 @@ class App:
         if self.hold:                       # 按住批准：绿色从下往上填满
             level = 7 * (1 - self._progress(now))
             return wp.cells(lambda x, y: rgb(0, 110, 20) if y >= level - .5 else rgb(0, 6, 1))
-        if (req or self.mode != "codex" and self.view().waiting) and self.cfg["wallpaper_alert"]:
-            k = .12 + .5 * (.5 + .5 * math.sin(now * math.tau / 1.6))
-            color = (127, 0, 0) if req and req.danger else (127, 50, 0)
-            light = rgb(*(round(c * k) for c in color))
+        app, state = self.slot(now, req)
+        ask = req or self.mode != "codex" and self.view().waiting
+        if ask and self.cfg["wallpaper_alert"] and (state != WAIT or req and req.danger):   # 危险命令总是红的
+            if not (req and req.danger):
+                return wp.render("flash", now, self.cfg["wallpaper_brightness"])
+            light = rgb(round(127 * (.12 + .5 * (.5 + .5 * math.sin(now * math.tau / 1.6)))), 0, 0)
             return wp.cells(lambda x, y: light)
-        return wp.render(wp.wall_of(self.look, self.mode), self.phase, self.cfg["wallpaper_brightness"])
+        while self.peek and now >= self.peek[0][1]:
+            self.peek.pop(0)
+        wall = self.peek[0][0] if self.peek else wp.wall_of(self.look, app, state)
+        return wp.render(wall, self.phase, self.cfg["wallpaper_brightness"])
 
     def frame(self, now):
         req, act = self.current(), self.active()
         view = None if self.mode == "codex" else self.view()
         ask = req or view and view.waiting
         wall = self._wall(now, req)
+        grid = self.overview(now) if self.board and not self.hold else None      # 按住批准时要看到绿色填满
         level = ORDER.index(act.effort) if act and act.effort in ORDER else -1
         known = self.watcher.levels(act.model) if act else None
         f = {}
         for n, k in self.keys.items():
             kind, _, arg = k["action"].partition(":")
+            if grid and n in grid:
+                f[n] = grid[n]
+                continue
             if kind == "wall":
                 f[n] = wall.get(n, OFF)
                 continue
-            if kind in ("app", "sys_voice", "force_send"):
+            if kind in FOLLOW:
                 base = wall.get(n, OFF)
                 past = now - self.breath.get(n, -9)
                 if past >= BREATH:
@@ -646,11 +858,11 @@ class App:
                 continue
             if kind == "session" and view:
                 i = int(arg) - 1
-                f[n] = state_light(view.lights[i], now, i == view.current) if i < len(view.lights) else OFF
+                f[n] = state_light(view.lights[i], now, i == view.current, i) if i < len(view.lights) else OFF
                 continue
             if kind == "session":
                 s = self.watcher.slots[int(arg) - 1]
-                f[n] = state_light(s and s.light, now, s is act)
+                f[n] = state_light(s and s.light, now, s is act, int(arg) - 1)
                 continue
             if kind == "none" or not k["color"]:
                 f[n] = OFF
@@ -673,10 +885,11 @@ class App:
             f[self.target] = rgb(*(int(c * (.3 + .7 * (now % .4 < .2))) for c in (127, 127, 127)))
         for n, (light, end) in list(self.blink.items()):
             if now > end:
-                del self.blink[n]
+                self.blink.pop(n, None)
             else:
                 f[n] = light
-        states = [s.light for s in self.watcher.slots if s] + self.desk.db.lights() + [WAIT] * bool(ask)
+        states = [s.light for s in self.watcher.slots if s] + self.desk.db.lights() \
+            + [WAIT] * bool(ask) + ([view.state] if view else []) + [v.state for v in self.desk.view.values() if self.board]
         top = next((x for x in (WAIT, ERROR, WORK, DONE) if x in states), None)
         f[LOGO] = state_light(top, now) if top else rgb(24, 11, 5)
         return f
@@ -703,7 +916,7 @@ def demo():
         end = time.monotonic() + 24
         while (now := time.monotonic()) < end:
             f = wp.render(wp.WALLS[int((end - now) // 4) % len(wp.WALLS)][0], now, .6)
-            f.update({n: state_light(s, now) for n, s in zip(SESSION, states)})
+            f.update({n: state_light(s, now, seat=n - 81) for n, s in zip(SESSION, states)})
             pad.show(f)
             time.sleep(.045)
     finally:
@@ -716,7 +929,11 @@ def main():
         return ask_quit()
     if "--demo" in sys.argv:
         return demo()
-    if "--admin" in sys.argv:           # 点「否」就什么都不变，原来的控制台继续运行
+    if "--autostart" in sys.argv:
+        return actions.set_autostart("on" in sys.argv)
+    if "--admin" in sys.argv:           # 打开过开机自动启动就不用再确认；否则弹出确认，点「否」原来的控制台继续运行
+        if actions.run_autostart():
+            return
         ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, f'"{ROOT / "main.py"}" --replace', None, 1)
         return
     if "--replace" in sys.argv and ask_quit():
@@ -740,24 +957,31 @@ def main():
     root = tk.Tk()
     root.withdraw()
     pad = Link()
-    app = App(cfg, pad, Watcher(DATA / "slots.json"), approvals, root, DATA / "look.json", keymap.FILE, apps.Desk())
-    approvals.lights, approvals.auto = app.snapshot, app.auto
+    app = App(cfg, pad, Watcher(), approvals, root, DATA / "look.json", keymap.FILE, apps.Desk())
+    approvals.lights, approvals.auto, approvals.pace = app.snapshot, app.auto, lambda: list(pad.pace)
     app.restart = lambda: subprocess.Popen([sys.executable, str(ROOT / "main.py"), "--replace"], close_fds=True)
+    tray = Tray()
     logging.info("启动%s", "（管理员）" if actions.is_admin() else "")
 
-    def loop():
-        if approvals.quit.is_set():
-            return root.quit()
-        try:
-            app.tick()
-        except Exception:
-            logging.exception("主循环出错")
-        root.after(15, loop)
-
+    actions.fine_timer()            # 不然歇 1 毫秒会变成 15 毫秒，画面一顿一顿
+    painter = threading.Thread(target=app.paint, args=(approvals.quit,), daemon=True)
+    painter.start()
     try:
-        root.after(0, loop)
-        root.mainloop()
+        while not approvals.quit.is_set():
+            try:
+                root.update()
+                app.work()
+                tray.board = app.board
+                tray.tell(pad.online and not pad.stuck, words(pad.online, pad.stuck, app.mode))
+                while not tray.events.empty():
+                    app.command(tray.events.get())
+            except Exception:
+                logging.exception("主循环出错")
+            time.sleep(.01)
     finally:
+        approvals.quit.set()
+        painter.join(1)
+        tray.close()
         approvals.close()
         pad.close()
         (DATA / "runtime.json").unlink(missing_ok=True)
@@ -767,4 +991,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:           # 没有窗口，出错了看不见，所以写进日志
+        logging.basicConfig(filename=DATA / "log.txt", level=logging.INFO, encoding="utf-8",
+                            format="%(asctime)s %(levelname)s %(message)s")
+        logging.exception("控制台出错退出")
+        raise

@@ -51,6 +51,7 @@ def state():
                         for a, n, c, t in items]] for g, items in keymap.GROUPS],
         "keys": keys, "defaults": keymap.defaults(), "look": wp.load_look(LOOKFILE), "note": note,
         "walls": [{"id": w[0], "name": w[1], "family": w[2]} for w in wp.WALLS], "running": running(),
+        "states": wp.STATES, "when": wp.WHEN, "sets": wp.SETS,
     }
 
 
@@ -74,8 +75,15 @@ def set_look(body):
                 look["apps"][body["app"]] = body["wallpaper"]
             else:
                 raise ValueError("没有这个软件")
+        if "states" in body:                # 一个软件的全部状态一起换
+            app, states = body.get("app"), body["states"]
+            if app not in wp.AGENTS or wp.clean_states(app, states) != states:
+                raise ValueError("没有这个软件、状态或壁纸")
+            look["states"][app] = states
         if "split" in body:
             look["split"] = body["split"] is True
+        if "board" in body:
+            look["board"] = body["board"] is True
         if "enabled" in body:
             look["enabled"] = [w[0] for w in wp.WALLS if w[0] in body["enabled"]]
             if not look["enabled"]:
@@ -170,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             return self._reply(200, {"running": running(), "look": wp.load_look(LOOKFILE)})
         if path.startswith("/api/wall/") and path[10:] in wp.BY_ID:
-            return self._reply(200, wp.frames(path[10:]))
+            return self._reply(200, wp.frames(path[10:], 20))
         self._reply(404, {"error": "没有这个地址"})
 
     def do_POST(self):
@@ -197,15 +205,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def version():
+    """程序文件的修改时间。更新过程序后，旧的设置程序不能再写设置，否则会丢掉它不认识的内容。"""
+    return [(ROOT / n).stat().st_mtime_ns for n in ("settings.py", "wallpaper.py", "keymap.py")]
+
+
 def main():
     DATA.mkdir(exist_ok=True)
+    born = version()
     srv = Server()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     if "--no-browser" in sys.argv:
         print(srv.url, flush=True)
     else:
         webbrowser.open(srv.url)
-    while time.monotonic() - srv.seen < 180:
+    while time.monotonic() - srv.seen < 180 and version() == born:
         time.sleep(2)
 
 

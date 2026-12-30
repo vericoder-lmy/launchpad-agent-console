@@ -13,8 +13,11 @@
 !/docs/web_walls.jpg
 !/docs/walls.png
 !/docs/walls_ai.png
+!/docs/walls_sets.png
+!/docs/overview.png
 !/docs/draw_walls.py
 !/docs/draw_brands.py
+!/docs/draw_sets.py
 # 自动生成的
 __pycache__/
 *.pyc

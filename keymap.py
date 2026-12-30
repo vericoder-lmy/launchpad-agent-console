@@ -22,6 +22,7 @@ GROUPS = [
         ("app:codex", "Codex", "#6ec8ff", "调出 Codex。平时跟随壁纸，按下时浅蓝色呼吸 2 秒"),
         ("app:claude", "Claude", "#ff7a30", "调出 Claude 桌面版。平时跟随壁纸，按下时橙色呼吸 2 秒"),
         ("app:antigravity", "Antigravity", "#28b4dc", "调出 Antigravity。平时跟随壁纸，按下时彩虹色呼吸 2 秒"),
+        ("overview", "三家总览", "#b478ff", "灯板变成三家 AI 的总览：每家两排，上排是厂家的颜色，下排是会话的状态，按一下跳过去。按住 1 秒回到壁纸。网页右上方和托盘里也能开关"),
     ]),
     ("审批", [
         ("approve", "批准", "#1eb254", "按住 0.5 秒批准，危险命令 1.5 秒。有请求时才亮起"),
@@ -70,7 +71,8 @@ def defaults():
     keys.update({91 + i: entry(a) for i, a in enumerate(top)})
     keys.update({89 - i * 10: entry(a) for i, a in enumerate(side)})
     keys.update({80 + i: entry(f"session:{i}") for i in range(1, 9)})
-    keys.update({11: entry("app:codex"), 12: entry("app:claude"), 13: entry("app:antigravity"), 18: entry("force_send")})
+    keys.update({11: entry("app:codex"), 12: entry("app:claude"), 13: entry("app:antigravity"),
+                 14: entry("overview"), 18: entry("force_send")})
     return keys
 
 

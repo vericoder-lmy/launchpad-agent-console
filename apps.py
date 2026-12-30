@@ -6,6 +6,7 @@
 - 所有操作在一个后台线程里做，结果放进 results，由主程序提示。
 """
 import ctypes as C
+import logging
 import queue
 import re
 import sqlite3
@@ -16,7 +17,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import actions
-from codex_watch import DONE, IDLE, WAIT, WORK
+from codex_watch import DONE, IDLE, STALE, UNKNOWN, WAIT, WORK
 
 sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 EXE = {"codex": "chatgpt.exe", "claude": "claude.exe", "antigravity": "antigravity.exe"}
@@ -25,24 +26,34 @@ AGDB = Path.home() / ".gemini/antigravity/conversation_summaries.db"
 LINK, BUTTON = 50005, 50000
 NOT_CHAT = {"new conversation", "plugins", "新对话", "新建对话", "插件"}
 DICTATE = re.compile(r"dictat|听写", re.I)
-STOP = re.compile(r"^(stop|停止)( response| generating| claude|回复|生成)?$", re.I)
+# Claude 在回答时，输入框里才有这个按钮。只写着「停止」的可能是停别的东西，不能用来判断它在不在干活
+BUSY = re.compile(r"^(stop|停止)\s*(claude(['’]s)?\s*)?(response|reply|generating|回复|响应|回答|生成)", re.I)
+STOP = re.compile(r"^(stop|停止)( claude)?$", re.I)
 KEYS = r"[\s\W\d]*((ctrl|cmd|enter|return|esc|escape)[\s\W\d]*)*$"         # 按钮名字后面可能带着快捷键
 ALLOW = re.compile("^(allow once|允许一次|仅允许一次)" + KEYS, re.I)
 DENY = re.compile("^(deny|decline|拒绝)" + KEYS, re.I)
 HOLD = 2.0                  # 连续等这么久才亮灯：自动批准时会闪一下等待，那不用用户管
+FORGET = 3600               # 离开时还在干活的会话，这么久没再打开就不记了
+SEEN = 8.0                  # 做完以后至少显示这么久；之后你正看着它，就算看过了
 # 读到的内容：titles 前 8 个会话，current 当前会话的位置，lights 每个会话的状态，
-# waiting 当前会话在等批准（要亮灯提醒），pending 此刻有请求（不管等了多久，按批准键就有效）
-View = namedtuple("View", "titles current lights waiting pending", defaults=((), None, (), False, False))
+# waiting 当前会话在等批准（要亮灯提醒），pending 此刻有请求（不管等了多久，按批准键就有效），
+# state 当前会话的状态（它不在前 8 个里时也有）
+View = namedtuple("View", "titles current lights waiting pending state", defaults=((), None, (), False, False, IDLE))
 
 
 class Failed(Exception):
     pass
 
 
+def claude_name(window):
+    """Claude 的窗口标题 -> 会话名。"""
+    return re.sub(r"\s*[—-]\s*Claude$", "", window)
+
+
 def current_index(app, titles, window):
     """从窗口标题看当前是哪个会话。Antigravity 的标题是「会话 - 项目」，太长会截断。"""
     if app == "claude":
-        name = re.sub(r"\s*[—-]\s*Claude$", "", window)
+        name = claude_name(window)
         return titles.index(name) if name in titles else None
     best = [(len(t), i) for i, t in enumerate(titles) if window == t or window.startswith(t + " - ")]
     if best:
@@ -58,7 +69,8 @@ class AgDb:
     等待标记和它自己界面的规则一样：有等待步骤，并且会话没有被终止。"""
 
     def __init__(self, path=AGDB):
-        self.path, self.rows, self.done = Path(path), [], set()
+        self.path, self.rows, self.done = Path(path), [], {}       # done：做完还没看的会话 -> 什么时候做完的
+        self.noted = set()      # 做完的画面已经看过的会话
         self.since = {}         # 会话 -> 从什么时候开始等
 
     def poll(self, alive=True):
@@ -81,9 +93,10 @@ class AgDb:
         self.since = {r[0]: self.since.get(r[0], now) for r in rows if r[3]}
         for cid, _, status, _ in rows:
             if cid in was and (status or "").endswith("IDLE"):
-                self.done.add(cid)
+                self.done[cid] = now
+                self.noted.discard(cid)
             elif not (status or "").endswith("IDLE"):
-                self.done.discard(cid)
+                self.done.pop(cid, None)
 
     def pending(self, title):
         return any(r[1] == title and r[3] for r in self.rows)
@@ -96,12 +109,20 @@ class AgDb:
             return WAIT if time.monotonic() - self.since[row[0]] >= HOLD else WORK
         if not (row[2] or "").endswith(("IDLE", "UNSPECIFIED")):
             return WORK
-        if seen:
-            self.done.discard(row[0])
+        if seen and time.monotonic() - self.done.get(row[0], 0) >= SEEN:
+            self.done.pop(row[0], None)
         return DONE if row[0] in self.done else IDLE
 
     def lights(self):
         return [self.light(r[1]) for r in self.rows if r[1]]
+
+    def news(self, front):
+        """和 lights 一样，但用户看着这个软件时已经做完一会儿的不算新消息，之后离开了也不再算。"""
+        now = time.monotonic()
+        if front:
+            self.noted |= {cid for cid, at in list(self.done.items()) if now - at >= SEEN}
+        old = {r[1] for r in self.rows if r[0] in self.noted}
+        return [IDLE if s == DONE and r[1] in old else s for r in self.rows if r[1] for s in (self.light(r[1]),)]
 
 
 class Desk:
@@ -111,10 +132,14 @@ class Desk:
         self.view = {"claude": View(), "antigravity": View()}
         self.db = db or AgDb()
         self.mode = "codex"
+        self.both = False           # 灯板在显示三家总览，两个软件都要读
         self.jobs, self.results = queue.Queue(), []
         self.uia = None
         self.poked = 0
         self.asked = None           # Claude 的批准按钮从什么时候开始出现
+        self.work = {}              # Claude 在干活的会话 -> 最后一次看到它在干活的时间。离开后还记着，灯才能同时亮几个
+        self.ended = None           # Claude 刚做完的会话：(会话, 时间)
+        self.here = (None, 0.0)     # Claude 正打开的会话，和打开的时间
         self.alive = (0, True)      # Antigravity 在不在运行：(上次检查时间, 结果)
         if start:
             threading.Thread(target=self._run, daemon=True).start()
@@ -154,11 +179,51 @@ class Desk:
 
     def refresh(self):
         self.poll()
-        if self.mode in self.view:
+        for app in self.view:
+            if app != self.mode and not self.both:
+                continue
             try:
-                self.view[self.mode] = self.read(self.mode)
+                self.view[app] = self.read(app)
             except (self.err, OSError):     # 读不到就先不提醒，免得橙灯一直亮
-                self.view[self.mode] = self.view[self.mode]._replace(waiting=False, pending=False)
+                v = self.view[app]
+                self.view[app] = v._replace(waiting=False, pending=False, state=IDLE if v.state == WAIT else v.state)
+
+    def states(self, app, front):
+        """这个软件里正在发生的事。front：用户正看着它。"""
+        return [self.view[app].state] + (self.db.news(front) if app == "antigravity" else [])
+
+    def _claude(self, name, busy, front):
+        """Claude 不公开自己的状态，只能看回答时才有的停止按钮：有就是干活中；同一个会话里它消失 2 秒，就是做完了。
+        按钮只有正打开的会话才有，所以离开时还在干活的先记着，回来再核对。"""
+        now = time.monotonic()
+        if self.here[0] != name:
+            self.here = name, now
+        came = self.here[1]
+        if self.ended and self.ended[0] != name:
+            self.ended = None
+        if busy:
+            if now - came > .3:         # 刚切过来时，看到的可能还是上一个会话的按钮，下一次再记
+                if name not in self.work:
+                    logging.info("Claude 开始干活")
+                self.work[name], self.ended = now, None
+            return WORK
+        if name in self.work:
+            if now - max(self.work[name], came) < HOLD:
+                return WORK
+            del self.work[name]
+            self.ended = name, now
+            logging.info("Claude 做完了")
+        if self.ended and front and now - self.ended[1] >= SEEN:
+            self.ended = None
+        return DONE if self.ended else IDLE
+
+    def _left(self, name):
+        """没打开的 Claude 会话：离开时还在干活就算干活中。10 分钟没再打开，不知道做完没有，算状态不明。"""
+        gone = time.monotonic() - self.work.get(name, -FORGET)
+        if gone >= FORGET:
+            self.work.pop(name, None)
+            return IDLE
+        return WORK if gone < STALE else UNKNOWN
 
     def _all(self, hwnd, kind):
         found = self.uia.ElementFromHandle(hwnd).FindAll(4, self.uia.CreatePropertyCondition(30003, kind))
@@ -211,17 +276,23 @@ class Desk:
             lights = [self.db.light(t, seen=front and i == now) for i, t in enumerate(titles)]
             waiting = now is not None and lights[now] == WAIT
             pending = now is not None and self.db.pending(titles[now])
+            state = lights[now] if now is not None else IDLE
         else:
-            pending = self._pair(hwnd) is not None
+            buttons = self._all(hwnd, BUTTON)
+            pending = self._pair(hwnd, buttons) is not None
             self.asked = (self.asked or time.monotonic()) if pending else None
             waiting = pending and time.monotonic() - self.asked >= HOLD
-            lights = [WAIT if waiting and i == now else IDLE for i in range(len(titles))]
-        return View(tuple(titles[:8]), now, tuple(lights[:8]), waiting, pending)
+            busy = pending or any(BUSY.match((b.CurrentName or "").strip()) for b in buttons)
+            name = claude_name(actions.title(hwnd))
+            state = self._claude(name, busy, front)
+            state = WAIT if waiting else state
+            lights = [state if i == now else IDLE if t == name else self._left(t) for i, t in enumerate(titles)]
+        return View(tuple(titles[:8]), now, tuple(lights[:8]), waiting, pending, state)
 
-    def _pair(self, hwnd):
+    def _pair(self, hwnd, buttons=None):
         """Claude 屏幕上的「允许一次」和「拒绝」。两种都正好一个才算，多个时分不清，不处理。
         自动批准的模式下不会出现这两个按钮；已经点过、正在处理的是灰色，也不算。"""
-        names = [((b.CurrentName or "").strip(), b) for b in self._all(hwnd, BUTTON)]
+        names = [((b.CurrentName or "").strip(), b) for b in (self._all(hwnd, BUTTON) if buttons is None else buttons)]
         yes, no = ([b for n, b in names if x.match(n) and b.CurrentIsEnabled] for x in (ALLOW, DENY))
         return (yes[0], no[0]) if len(yes) == 1 and len(no) == 1 else None
 
@@ -297,9 +368,13 @@ class Desk:
         return ""
 
     def _stop(self, app, hwnd):
-        for b in self._all(hwnd, BUTTON):
-            if "agy-stop-button" in (b.CurrentClassName or "") or app == "claude" and STOP.match((b.CurrentName or "").strip()):
-                return self._invoke(b)
+        buttons = self._all(hwnd, BUTTON)
+        if app == "claude":         # 先找停止回答的，没有再找只写着「停止」的
+            hit = [b for want in (BUSY, STOP) for b in buttons if want.match((b.CurrentName or "").strip())]
+        else:
+            hit = [b for b in buttons if "agy-stop-button" in (b.CurrentClassName or "")]
+        if hit:
+            return self._invoke(hit[0])
         if app == "claude":
             return self._press(app, "esc")
         raise Failed("Antigravity 现在没有在运行")

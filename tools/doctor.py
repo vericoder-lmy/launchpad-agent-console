@@ -12,9 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-FILES = ("actions approvals apps codex_hook codex_watch effort install keymap main overlay pad settings wallpaper".split(),
+FILES = ("actions approvals apps codex_hook codex_watch effort install keymap main overlay pad settings tray wallpaper".split(),
          "web/page.html web/style.css web/lights.js web/page.js web/logos/codex.svg web/logos/claude.svg web/logos/antigravity.svg "
-         "web/logos/sys_voice.svg web/logos/force_send.svg assets/launchpad.webp vendor/comtypes/__init__.py config.json tools/py.cmd".split())
+         "web/logos/sys_voice.svg web/logos/force_send.svg web/logos/overview.svg assets/launchpad.webp assets/tray.ico assets/tray_off.ico vendor/comtypes/__init__.py config.json tools/py.cmd".split())
 bad = 0
 
 
@@ -32,6 +32,16 @@ def limited(work, secs=6):
     t.start()
     t.join(secs)
     return out[0] if out else None
+
+
+def pace():
+    """灯板最近几秒每秒多少帧，最长隔多久才换一次。"""
+    run = json.loads((ROOT / "data" / "runtime.json").read_text("utf-8"))
+    req = urllib.request.Request(f"http://127.0.0.1:{run['port']}/pace", headers={"X-Token": run["token"]})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as r:
+        at = [t for t, _ in json.load(r)]
+    gaps = sorted(b - a for a, b in zip(at, at[1:]))
+    return len(gaps) / sum(gaps), gaps[-1] * 1000, sum(g > .05 for g in gaps) / len(gaps) * 100
 
 
 def lights():
@@ -123,6 +133,9 @@ def main():
     d = {}
     try:
         d, kinds = lights()
+        if d["on"]:
+            fps, worst, late = pace()
+            say(True if fps > 30 and late < 2 else None, "流畅度", f"每秒 {fps:.0f} 帧，最长隔 {worst:.0f} 毫秒")
         say(d["on"], "控制台", f"正在运行，已连接灯板，2 秒内刷新 {kinds} 种画面" if d["on"] else
             "在运行，但灯板卡住了，双击「修复灯板.bat」" if d.get("stuck") else "在运行，但没连上灯板")
     except (OSError, ValueError, KeyError):
@@ -139,6 +152,8 @@ def main():
             high.add(actions._exe(h) or "看不到名字的程序")
         return True
     actions.u32.EnumWindows(cb, 0)
+    say(None, "开机自动启动", "已打开，登录后自动用管理员权限运行" if actions.autostart()
+        else "没有打开。右键点任务栏右下角的图标可以打开")
     if d.get("admin"):
         say(None, "控制台权限", "管理员，所有软件都能收到按键")
     elif high:
